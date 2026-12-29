@@ -33,6 +33,15 @@
       "all_frames": true,
       "match_about_blank": true,
       "exclude_matches": ["https://hangouts.google.com/*", "https://meet.google.com/*"],
+      "js": ["mse-tap-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "exclude_matches": ["https://hangouts.google.com/*", "https://meet.google.com/*"],
       "js": ["content-bridge.js"],
       "run_at": "document_start",
       "world": "ISOLATED"
@@ -46,6 +55,18 @@
       "js": ["inject.js"],
       "run_at": "document_idle",
       "world": "MAIN"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "gop-worker.js",
+        "reverse-audio-worklet.js",
+        "reverse-host.html",
+        "reverse-host.js"
+      ],
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "use_dynamic_url": true
     }
   ]
 }

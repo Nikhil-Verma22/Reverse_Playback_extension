@@ -64,6 +64,7 @@ export class SeekFallback {
     }
 
     if (!this.hiddenPaused) {
+      this._lastStepAt = performance.now();
       this._scheduleNextStep(0);
     }
   }
@@ -174,7 +175,6 @@ export class SeekFallback {
       clearTimeout(this._stepTimer);
     }
     const myGen = this.gen;
-    this._lastStepAt = performance.now();
     this._stepTimer = setTimeout(() => {
       this._stepTimer = null;
       if (myGen !== this.gen || !this.running || this.paused || this.hiddenPaused) {

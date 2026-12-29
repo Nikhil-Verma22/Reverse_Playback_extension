@@ -55,6 +55,7 @@ export class ReverseController {
     this.sourceId = null;
     this.mainPort = null;
     this.overlayCanvas = null;
+    this._bitmapCtx = null;
     this.resizeObserver = null;
     this.rafId = null;
     this.lastNudgeAt = 0;
@@ -489,30 +490,33 @@ export class ReverseController {
     }
 
     const canvas = this._createOverlayCanvas();
-    if (!canvas || typeof canvas.transferControlToOffscreen !== 'function') {
+    const bitmapCtx = canvas?.getContext?.('bitmaprenderer') || null;
+    if (!canvas || !bitmapCtx) {
       this._teardownTier1Session();
       this._enterTier2(this.speed, FALLBACK_REASONS.WEBGL_UNAVAILABLE);
       return;
     }
 
     const rect = this._syncOverlayGeometry();
-    const offscreen = canvas.transferControlToOffscreen();
+    const dpr = window.devicePixelRatio || 1;
+    const viewportW = Math.max(1, Math.round(rect.width));
+    const viewportH = Math.max(1, Math.round(rect.height));
+    canvas.width = Math.max(1, Math.round(viewportW * dpr));
+    canvas.height = Math.max(1, Math.round(viewportH * dpr));
+    this._bitmapCtx = bitmapCtx;
     const videoFit = getComputedStyle(this.video).objectFit || 'contain';
 
-    port.postMessage(
-      {
-        type: 'init',
-        sourceId: this.sourceId,
-        startTimeSec: this.playheadSec,
-        speed: this.speed,
-        canvas: offscreen,
-        viewportW: Math.max(1, Math.round(rect.width)),
-        viewportH: Math.max(1, Math.round(rect.height)),
-        dpr: window.devicePixelRatio || 1,
-        videoFit,
-      },
-      [offscreen]
-    );
+    port.postMessage({
+      type: 'init',
+      sourceId: this.sourceId,
+      startTimeSec: this.playheadSec,
+      speed: this.speed,
+      canvas: null,
+      viewportW,
+      viewportH,
+      dpr,
+      videoFit,
+    });
 
     // Sync current volume/mute to audio host
     window.postMessage(
@@ -546,6 +550,19 @@ export class ReverseController {
         }
         break;
 
+      case 'frame':
+        if (msg.bitmap) {
+          if (this._bitmapCtx) {
+            this._bitmapCtx.transferFromImageBitmap(msg.bitmap);
+          } else {
+            msg.bitmap.close?.();
+          }
+        }
+        if (Number.isFinite(msg.ptsSec)) {
+          this.playheadSec = msg.ptsSec;
+        }
+        break;
+
       case 'telemetry':
         if (msg.stats) {
           this.tier1Stats = msg.stats;
@@ -570,6 +587,9 @@ export class ReverseController {
         this.playheadSec = 0;
         this.mode = REVERSE_MODES.AT_START;
         this.userPaused = true;
+        if (this.tier1Stats) {
+          this.tier1Stats.ptsSec = 0;
+        }
         this._stopTier1Loop();
         this._syncBadge();
         break;
@@ -724,12 +744,21 @@ export class ReverseController {
         return;
       }
       const rect = this._syncOverlayGeometry();
+      const dpr = window.devicePixelRatio || 1;
+      const viewportW = Math.max(1, Math.round(rect.width));
+      const viewportH = Math.max(1, Math.round(rect.height));
+      const pxW = Math.max(1, Math.round(viewportW * dpr));
+      const pxH = Math.max(1, Math.round(viewportH * dpr));
+      if (this.overlayCanvas.width !== pxW || this.overlayCanvas.height !== pxH) {
+        this.overlayCanvas.width = pxW;
+        this.overlayCanvas.height = pxH;
+      }
       const videoFit = getComputedStyle(this.video).objectFit || 'contain';
       this.mainPort.postMessage({
         type: 'resize',
-        viewportW: Math.max(1, Math.round(rect.width)),
-        viewportH: Math.max(1, Math.round(rect.height)),
-        dpr: window.devicePixelRatio || 1,
+        viewportW,
+        viewportH,
+        dpr,
         videoFit,
       });
     };
@@ -782,6 +811,7 @@ export class ReverseController {
   }
 
   _removeOverlayCanvas() {
+    this._bitmapCtx = null;
     if (this.overlayCanvas) {
       this.overlayCanvas.remove();
       this.overlayCanvas = null;
@@ -814,8 +844,7 @@ export class ReverseController {
 
   _hideTier1OverlayAndPause() {
     // Pause and tear down the Worker/canvas cleanly on exit to forward playback;
-    // fresh canvas is always required on re-entry because transferControlToOffscreen
-    // is single-use per canvas element.
+    // fresh canvas + ImageBitmap context are created on re-entry.
     this._teardownTier1Session();
   }
 
@@ -824,6 +853,7 @@ export class ReverseController {
     this._clearNudgeState();
     this._detachOverlayObservers();
     this._removeOverlayCanvas();
+    this.tier1Stats = null;
 
     if (this._windowMessageHandler) {
       window.removeEventListener('message', this._windowMessageHandler);

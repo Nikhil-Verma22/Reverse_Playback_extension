@@ -12,6 +12,7 @@
     "test:integration": "vitest run tests/integration/",
     "test:tlc": "node scripts/tlc.mjs",
     "test:e2e": "npm run build && node tests/e2e/run-e2e.js",
+    "bench:reverse": "npm run build && node tests/e2e/reverse-benchmark.js",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "lint": "eslint \"src/**/*.js\" \"tests/**/*.js\"",

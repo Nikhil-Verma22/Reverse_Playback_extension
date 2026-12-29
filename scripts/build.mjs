@@ -51,7 +51,9 @@ async function copyStaticFiles() {
       'LICENSE': path.join(outDir, 'LICENSE'),
       'CONTRIBUTING.md': path.join(outDir, 'CONTRIBUTING.md'),
       'PRIVACY.md': path.join(outDir, 'PRIVACY.md'),
-      'README.md': path.join(outDir, 'README.md')
+      'README.md': path.join(outDir, 'README.md'),
+      'src/reverse/reverse-host.html': path.join(outDir, 'reverse-host.html'),
+      'node_modules/mediabunny/LICENSE': path.join(outDir, 'MEDIABUNNY-LICENSE'),
     };
 
     // Perform copy operations
@@ -77,6 +79,10 @@ async function build() {
       entryPoints: {
         'content-bridge': 'src/entries/content-bridge.js',
         'inject': 'src/entries/inject-entry.js',
+        'mse-tap-main': 'src/reverse/mse-tap-main.js',
+        'gop-worker': 'src/reverse/gop-worker.js',
+        'reverse-audio-worklet': 'src/reverse/reverse-audio-worklet.js',
+        'reverse-host': 'src/reverse/reverse-host.js',
         'background': 'src/background.js',
         'ui/popup/popup': 'src/ui/popup/popup.js',
         'ui/options/options': 'src/ui/options/options.js'

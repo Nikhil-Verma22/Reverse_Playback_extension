@@ -21,6 +21,7 @@ import {
   readPreference,
   resolveRuntimeSettings,
 } from '../utils/runtime-settings.js';
+import { createWorkerHost } from '../reverse/worker-host.js';
 
 const docEl = document.documentElement;
 let bridgeInitialized = false;
@@ -69,6 +70,14 @@ function init() {
     let earlyChanges = [];
     let disabledForDocument = false;
     let bridgeActive = false;
+    const workerHost = createWorkerHost({
+      isActive: () => bridgeActive,
+      getPreferences: () => ({
+        reverseEnabled: stored ? readPreference(stored, 'reverseEnabled') : false,
+        reverseAudioEnabled: stored ? readPreference(stored, 'reverseAudioEnabled') : false,
+        reverseMemoryBudgetMB: stored ? readPreference(stored, 'reverseMemoryBudgetMB') : 512,
+      }),
+    });
 
     // Start the read without awaiting it. The request listener is installed in
     // this same task, so MAIN cannot fire into a listener-free window.
@@ -99,11 +108,15 @@ function init() {
             ? resolveRuntimeSettings(stored, location.href, [...(location.ancestorOrigins ?? [])])
             : null;
         if (!settings) {
+          workerHost.sendKillSwitch(true);
           dispatchAbort();
           return;
         }
 
         bridgeActive = true;
+        if (!settings.reverseEnabled) {
+          workerHost.sendKillSwitch(true);
+        }
         dispatch('VSC_SETTINGS_READY', { settings });
       },
       { once: true }
@@ -128,6 +141,7 @@ function init() {
       }
       if (enabledChange?.newValue === false) {
         bridgeActive = false;
+        workerHost.sendKillSwitch(true);
         dispatch('VSC_MESSAGE', { type: MESSAGE_TYPES.TEARDOWN });
         return;
       }
@@ -138,6 +152,11 @@ function init() {
       // The page hears about a change only if it alters a runtime preference.
       const visibleChanges = preferenceChanges(before, stored);
       if (visibleChanges) {
+        if (visibleChanges.reverseEnabled?.newValue === false) {
+          workerHost.sendKillSwitch(true);
+        } else if (visibleChanges.reverseEnabled?.newValue === true) {
+          workerHost.sendKillSwitch(false);
+        }
         dispatch('VSC_STORAGE_CHANGED', visibleChanges);
       }
     });

@@ -438,11 +438,15 @@ class VideoSpeedExtension {
           video.readyState
         );
         const listener = () => {
-          this.deferredMediaListeners.delete(video);
+          this.clearDeferredMediaListener(video);
           this.onVideoFound(video, parent);
         };
         this.deferredMediaListeners.set(video, listener);
         video.addEventListener('loadeddata', listener, { once: true });
+        // MSE videos sought mid-load may drop to readyState 1 after loadeddata
+        // already fired once and later recover to 3/4 via canplay/seeked only.
+        video.addEventListener('canplay', listener, { once: true });
+        video.addEventListener('seeked', listener, { once: true });
         return;
       }
 
@@ -480,6 +484,8 @@ class VideoSpeedExtension {
       return;
     }
     video.removeEventListener('loadeddata', listener);
+    video.removeEventListener('canplay', listener);
+    video.removeEventListener('seeked', listener);
     this.deferredMediaListeners.delete(video);
   }
 
@@ -487,6 +493,8 @@ class VideoSpeedExtension {
   clearDeferredMediaListeners() {
     for (const [video, listener] of this.deferredMediaListeners) {
       video.removeEventListener('loadeddata', listener);
+      video.removeEventListener('canplay', listener);
+      video.removeEventListener('seeked', listener);
     }
     this.deferredMediaListeners.clear();
   }
