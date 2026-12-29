@@ -135,6 +135,16 @@ class ShadowDOMManager {
         font-size: 0.72em;
         opacity: 0.9;
       }
+
+      #controller.vsc-reverse-buffering .draggable {
+        color: #ffd54f;
+      }
+
+      #controller.vsc-reverse-buffering .draggable::before {
+        content: '⋯ ';
+        font-size: 0.85em;
+        opacity: 0.95;
+      }
       
       button {
         opacity: 1;

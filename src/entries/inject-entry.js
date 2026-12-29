@@ -34,6 +34,7 @@ import '../observers/mutation-observer.js';
 // Core functionality - depends on settings and observers
 import '../reverse/constants.js';
 import '../reverse/seek-fallback.js';
+import '../reverse/youtube-ui-sync.js';
 import '../reverse/reverse-controller.js';
 import '../core/action-handler.js';
 import '../core/video-controller.js';

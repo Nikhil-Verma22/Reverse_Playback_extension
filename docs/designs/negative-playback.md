@@ -14,8 +14,8 @@ Existing VSC architecture summary (for context): `content-bridge.js` runs at `do
 
 Playback uses two tiers:
 
-1.  **Tier 1 (Primary MSE Engine):** A `document_start` `MAIN`-world tap (`mse-tap-main.js`) captures compressed Media Source Extensions (MSE) init and media segments (gated by the extension kill-switch and DRM checks). On entering negative speed, `content-bridge.js` spawns an extension-origin hidden host iframe (`reverse-host.html`, `1x1px`, `opacity: 0.001`) that launches `gop-worker.js` and same-origin `AudioContext` + `AudioWorklet` (`reverse-audio-worklet.js`). The Worker runs `SegmentStore` (150 MiB rolling ring buffer), demuxes fMP4 (H.264/AV1 + AAC) and WebM (VP9/AV1 + Opus) via `mediabunny@1.66.8`, decodes GOPs forward in a double-buffered ping-pong WebCodecs loop into pooled NV12/I420 memory (strictly evicting `VideoFrame`s before storing), sorts decoded frames by presentation timestamp (PTS), draws YUV-to-RGB via WebGL2 onto a transferred `OffscreenCanvas` overlay driven by `MAIN`-world `requestAnimationFrame` ticks, and optionally plays reversed audio between `-0.25x` and `-2.0x`.
-2.  **Tier 2 (Universal Fallback Engine):** `SeekFallback` pauses and mutes the native `<video>` and runs single-flight `seeked`-gated backward `currentTime` steps scaled by elapsed wall-clock time (`fastSeek()` at speeds `<= -4x` with stuck-keyframe detection). It activates automatically whenever DRM/Widevine, progressive non-MSE media, missing init segments, unsupported codecs/pixel formats, memory-budget overflow below `480p`, Worker/decoder errors, or blocked iframes prevent Tier 1.
+1.  **Tier 1 (Primary MSE Engine):** A `document_start` `MAIN`-world tap (`mse-tap-main.js`) captures compressed Media Source Extensions (MSE) init and media segments (gated by the extension kill-switch and DRM checks), with `try/catch`-hardened wrappers including `removeSourceBuffer`, `SourceBuffer.abort()`, and `SourceBuffer.remove()`. On entering negative speed, `content-bridge.js` spawns an extension-origin hidden host iframe (`reverse-host.html`, `1x1px`, `opacity: 0.001`) that launches `gop-worker.js` using relative dynamic-origin URLs (`new URL('gop-worker.js', location.href)`). The Worker runs `SegmentStore` (150 MiB rolling ring buffer), demuxes fMP4 (H.264/AV1 + AAC) and WebM (VP9/AV1 + Opus) via `mediabunny@1.66.8` (including embedded audio extraction on muxed video segments when no separate audio `SourceBuffer` exists), decodes GOPs forward in a double-buffered ping-pong WebCodecs loop (`prefer-software` probe with default fallback) into pooled NV12/I420 memory (strictly evicting `VideoFrame`s before storing), sorts decoded frames by presentation timestamp (PTS), draws YUV-to-RGB via WebGL2 onto a Worker-owned `OffscreenCanvas`, transfers `ImageBitmap` frames to a `bitmaprenderer` overlay `<canvas>` driven by `MAIN`-world `requestAnimationFrame` ticks, and optionally plays reversed audio between `-0.25x` and `-2.0x` on a top-level page `AudioContext` (unlocked synchronously inside the user's hotkey/click gesture for Chrome and Brave compatibility). `YouTubeUiSync` mirrors timestamp, scrubber progress, play/pause button icon/aria state, and suppresses `.ytp-pause-overlay` while reversing.
+2.  **Tier 2 (Universal Fallback Engine):** `SeekFallback` pauses and mutes the native `<video>` and runs single-flight `seeked`-gated backward `currentTime` steps scaled by elapsed wall-clock time (`fastSeek()` at speeds `<= -4x` with stuck-keyframe detection) with a starvation buffering watchdog (`2000 ms`) that pauses clock drift and auto-resumes on `canplay`/`seeked`. It activates automatically whenever DRM/Widevine, progressive non-MSE media, missing init segments, unsupported codecs/pixel formats, memory-budget overflow below `480p`, Worker/decoder errors, or blocked iframes prevent Tier 1.
 
 ## The Problem
 
@@ -33,7 +33,11 @@ Playback uses two tiers:
 - Achieve `>= 55 FPS` continuous reverse presentation on synthetic multi-GOP 1080p60 fMP4 (H.264) and WebM (VP9) streams, and `>= 28 FPS` on 4K30 streams (using automatic NV12 resolution scaling under the configured budget) in real Google Chrome with hardware acceleration.
 - Maintain zero leaked `VideoFrame` instances (`openVideoFrames === 0` after drain/destroy) and bounded heap/GPU memory across 30+ seconds of continuous reverse playback, rapid `-1x <-> +1x` switching, and SPA navigation.
 - Handle B-frame PTS ordering, `visibleRect`/`PlaneLayout` stride packing, 10-bit YUV down-conversion (to 8-bit NV12/I420), ABR codec/resolution switching, and high-speed (`<= -4x`) keyframe-only stepping in Tier 1.
-- Provide optional reversed audio (`-0.25x` to `-2.0x`) synced to `video.volume` and mute via same-origin `AudioContext` + `GainNode` + `AudioWorklet` inside `reverse-host.html`.
+- Provide optional reversed audio (`-0.25x` to `-2.0x`) synced to `video.volume` and mute via a top-level `AudioContext` + `GainNode` in `ReverseController` receiving stitched planar `Float32` PCM blocks (~200–500 ms) from `gop-worker.js`, ensuring autoplay unlock on Chrome and Brave.
+- Handle live YouTube quality switches (`SourceBuffer.abort()` / wide `remove()` / changed `initId` / `emptied` / `loadstart`) without deadlocking reverse or forward playback (including buffered `resumePos` snapping and forward recovery on exit).
+- Handle network drops / buffer starvation cleanly with strict single-flight backward fetch nudges, buffering badge indicator (`⋯`), frozen clock progression, and automatic resume when segments arrive (guarding against premature `endOfStream` jumps while segments remain queued in demux/decode).
+- Mirror YouTube's visible timestamp (`.ytp-time-current`, `H:MM:SS` for `>= 3600s`), progress bar/scrubber, play/pause button state, and pause overlay cleanly while reversing, and intercept player play/pause and scrubber interactions.
+- Expose live structured diagnostics via `window.__vscReverseDiag` (`tier`, `mode`, `audioTrackCaptured`, `audioCodec`, `audioError`, `audioContextState`, `decodedAudioBlocks`, `playedAudioBlocks`, `videoCodec`, `bufferedRange`, `stallState`, `ptsSec`, `qualitySwitching`, `pendingNudge`).
 - Fall back automatically to Tier 2 on DRM (`MediaKeys`/`setMediaKeys`/`encrypted`/`encv`/`enca`), non-MSE media, missing init segments, unsupported codecs/pixel formats, iframe/CSP blocks, `VideoDecoder` errors, `webglcontextlost`, or GOP memory overflow below `480p`.
 - Emit zero console or CSP errors in Chrome during extension load and playback.
 
@@ -62,13 +66,13 @@ Playback uses two tiers:
 
 - **Given**: Reverse playback is active at `-1.50x`.
 - **When**: The user presses `R` (reset to `1.00x`, remembering `-1.50` in memory-only `video.vsc.speedBeforeReset`) or presses `D` across zero.
-- **Then**: Decoding and audio pause/stop, `VideoDecoder`/`AudioDecoder` and NV12 buffers release, the overlay `<canvas>` hides/detaches (compressed `SegmentStore` + Worker stay warm until navigation/teardown for instant `-1x <-> +1x` re-entry, creating a fresh `<canvas>` on re-entry), `video.muted` restores, `video.currentTime` sets to `resumePos` (checking `Number.isFinite(resumePos)`, including `0`), `SpeedArbitration` executes normal `USER_SET` at the positive rate, and `video.play()?.catch(() => {})` resumes if `wasPlaying` is `true`.
+- **Then**: Decoding and audio stop cleanly, the Worker/iframe/WebGL2 context/top-level `AudioContext`/overlay `<canvas>` tear down (while `mse-tap-main.js` keeps its bounded 32 MiB compressed replay buffer for instant `-1x <-> +1x` re-entry), `YouTubeUiSync.restore()` restores original YouTube DOM controls/overlay, `video.muted` restores, `video.currentTime` snaps safely into the nearest `video.buffered` range if `resumePos` lies in a quality-switch gap, `SpeedArbitration` executes normal `USER_SET` at the positive rate, `video.play()?.catch(() => {})` resumes if `wasPlaying` is `true`, and `scheduleForwardRecovery()` triggers a single gentle recovery nudge + `play()` if `<video>` remains stuck at `readyState < 3` after `1200 ms`.
 
 ### CUJ 3: Reversing Past Buffered Segment History
 
 - **Given**: Tier 1 reverse playback approaches within `6.0s` of `earliestBufferedSec` (while `playhead > 0.1s`).
 - **When**: `gop-worker.js` emits `need-earlier-history`.
-- **Then**: `ReverseController` sets `pendingNudge = true` and silently seeks the muted, paused native `<video>.currentTime` to `Math.max(0, earliestBufferedSec - 8.0)` (cooldown `>= 1500 ms`). `VideoController.handleSeeking`/`handleSeek` ignore the synthetic event. Newly fetched segments flow through `mse-tap-main.js` into `SegmentStore`. If 2 consecutive nudges produce zero decrease in `earliestBufferedSec` (or 3000 ms timeout elapses), Tier 1 deterministically hands off `playhead` to Tier 2 (`reason: 'history-exhausted'`). Known UX trade-off: nudging the hidden native `<video>` moves YouTube's visible scrubber bar behind the overlay while active.
+- **Then**: `ReverseController` enforces strict single-flight serialization (`pendingNudge = true` cleared on `seeked`, significant `earliestBufferedSec` drop, or `12000 ms` timeout; cooldown `>= 2500 ms`; `lastNudgeAt` initialized to `-Infinity`), never aborting an in-flight download on a tight timer, and silently seeks the muted, paused native `<video>.currentTime` to `Math.max(0, earliestBufferedSec - 8.0)`. `VideoController.handleSeeking`/`handleSeek` ignore the synthetic event. Newly fetched segments flow through `mse-tap-main.js` into `SegmentStore`. If `3` consecutive nudges at `readyState >= 3` produce zero decrease in `earliestBufferedSec`, Tier 1 deterministically hands off `playhead` to Tier 2 (`reason: 'history-exhausted'`). While starved (`readyState < 3` or missing earlier GOP), both Tier 1 and Tier 2 freeze clock progression, display `.vsc-reverse-buffering` (`⋯` in `#ffd54f`) on the VSC badge, and automatically resume once new segments arrive in `SegmentStore` or `canplay`/`seeked` fires.
 
 ### CUJ 4: Play/Pause, Seek, Mark/Jump, Zero Stop, Tab Hidden, Live Disable, SPA Navigation
 
@@ -92,8 +96,8 @@ Playback uses two tiers:
 ### CUJ 6: Mid-Stream ABR Codec/Resolution Switch
 
 - **Given**: Player switches representation mid-playback (e.g., 1080p VP9 -> 4K AV1).
-- **When**: Reverse playback crosses from GOP `N` (`initId = 2`) into GOP `N-1` (`initId = 1`).
-- **Then**: `SegmentStore` keeps both `initId` entries pinned while referenced. `gop-worker.js` flushes/resets `VideoDecoder`, validates `VideoDecoder.isConfigSupported(nextConfig)`, reconfigures decoder, recomputes NV12 scaling dimensions, and continues monotonic backward PTS presentation (or falls back cleanly to Tier 2 if `nextConfig` is unsupported).
+- **When**: Reverse playback crosses from GOP `N` (`initId = 2`) into GOP `N-1` (`initId = 1`), or YouTube triggers a live quality switch (`SourceBuffer.abort()`, wide `SourceBuffer.remove()`, changed `initId`, or same-`sourceId` `emptied`/`loadstart`).
+- **Then**: `SegmentStore` discards aborted partial bytes (`discardPending`), supersedes older overlapping non-pinned segments across differing `initId`s so qualities never interleave, and keeps pinned `initId` entries alive while referenced. On a live init change, `gop-worker.js` emits `quality-switch-start`, closes the old `VideoDecoder` **without** awaiting `flush()` (preventing deadlocks on aborted switches), suspends reverse-fetch nudges, reconfigures for the new init, and emits `quality-switch-ready` once new segments decode (with a `4000 ms` resume guard on `canplay`). Falling back cleanly to Tier 2 if `nextConfig` is unsupported.
 
 ## Technical Plan (Architecture)
 
@@ -103,26 +107,27 @@ Playback uses two tiers:
 [MAIN world - document_start]                        [ISOLATED world - bridge]
 src/reverse/mse-tap-main.js                          src/entries/content-bridge.js + worker-host.js
   - wraps MediaSource/ManagedMediaSource/SourceBuf     - gates on bridgeActive && reverseEnabled
-  - wraps URL.createObjectURL/revoke + srcObject       - sends vsc-reverse-disable kill-switch if off
-  - wraps setMediaKeys + listens for 'encrypted'       - mounts 1x1 opacity:0.001 reverse-host.html iframe
-  - pre-handshake buffer (<= 32 MiB, init <= 8 MiB)    - sends trusted prefs (budget/audio) to iframe
+  - wraps removeSourceBuffer, abort, remove (try/catch)- sends vsc-reverse-disable kill-switch if off
+  - wraps URL.createObjectURL/revoke + srcObject       - mounts 1x1 opacity:0.001 reverse-host.html iframe
+  - wraps setMediaKeys + listens for 'encrypted'       - sends trusted prefs (budget/audio) to iframe
+  - pre-handshake buffer (<= 32 MiB, init <= 8 MiB)    - sends trusted init/close only
          |                                                       |
          | direct MessagePort (mainPort)                         v
-         | (zero-copy ArrayBuffer transfer)           [chrome-extension:// origin iframe]
+         | (zero-copy ArrayBuffer + ImageBitmap + PCM) [chrome-extension:// origin iframe]
          |                                            src/reverse/reverse-host.html + reverse-host.js
-[MAIN world - document_idle]                            - spawns new Worker(chrome.runtime.getURL('gop-worker.js'))
-src/core/action-handler.js                              - hosts same-origin AudioContext + GainNode (synced volume)
-  -> src/reverse/reverse-controller.js                  - loads reverse-audio-worklet.js via extension URL
-     - logicalSpeed in [-16, -0.07] U {0} U [0.07, 16]  - transfers mainPort <-> MAIN, audioPort <-> Worker
-     - sends rAF ticks, play/pause/seek/resize                  |
-     - syncs overlay <canvas> (fresh per Worker session)        v
-     - fallback -> src/reverse/seek-fallback.js       [Dedicated Worker: src/reverse/gop-worker.js]
-                                                        - SegmentStore (150 MiB, partial reassembly, pin/refcount)
-                                                        - mediabunny Demuxer (MP4 initInput / WebM CustomSource)
-                                                        - VideoDecoder (gen guard, decodeQueue<=8, serialized copyTo)
+[MAIN world - document_idle]                            - spawns new Worker(new URL('gop-worker.js', location.href))
+src/core/action-handler.js                              - transfers mainPort <-> MAIN, controlPort <-> Worker
+  -> src/reverse/reverse-controller.js                           |
+     - logicalSpeed in [-16, -0.07] U {0} U [0.07, 16]           |
+     - top-level AudioContext + GainNode (user-gesture unlocked) |
+     - YouTubeUiSync (time, scrubber, play/pause btn, overlay)   v
+     - window.__vscReverseDiag diagnostics            [Dedicated Worker: src/reverse/gop-worker.js]
+     - bitmaprenderer <canvas> overlay                  - SegmentStore (150 MiB, partial EBML/ISOBMFF reassembly)
+     - single-flight nudges & quality-switch pauses     - mediabunny Demuxer (MP4/WebM + embedded audio fallback)
+     - fallback -> src/reverse/seek-fallback.js         - VideoDecoder (prefer-software, gen guard, direct copyTo)
                                                         - Nv12BufferPool (512 MiB soft / 896-900 MiB hard)
-                                                        - YuvRenderer (WebGL2 OffscreenCanvas, BT.601/709/2020)
-                                                        - AudioDecoder (16+2 preroll, synthetic TS, f32-planar rev)
+                                                        - YuvRenderer (WebGL2 OffscreenCanvas -> ImageBitmap)
+                                                        - AudioDecoder (16+2 preroll -> planar audio-block PCM)
 ```
 
 ### Protocol & Interface Contracts
@@ -167,25 +172,31 @@ src/core/action-handler.js                              - hosts same-origin Audi
 4.  **`ReverseController` / `mse-tap-main` <-> `gop-worker.js` via `mainPort` (`ReverseController` is the sole `mainPort.onmessage` owner; `mse-tap-main.js` is send-only):**
     - Inbound (tap -> worker):
       - `{ type: 'register-track', sourceId, trackId, kind: 'video'|'audio', mimeType }`
-      - `{ type: 'append', sourceId, trackId, mimeType, mode: 'segments'|'sequence', timestampOffset, seq, bytes: ArrayBuffer }` (transfer `[bytes]`)
+      - `{ type: 'append', sourceId, trackId, mimeType, mode: 'segments'|'sequence', timestampOffset, seq, initChanged, bytes: ArrayBuffer }` (transfer `[bytes]`)
+      - `{ type: 'sb-abort', sourceId, trackId, kind }`
+      - `{ type: 'sb-remove', sourceId, trackId, kind, start, end }`
+      - `{ type: 'track-removed', sourceId, trackId, kind }`
       - `{ type: 'eos', sourceId }`
       - `{ type: 'drm', sourceId }`
     - Inbound (controller -> worker):
-      - `{ type: 'init', sourceId, startTimeSec, speed, canvas: OffscreenCanvas, viewportW, viewportH, dpr, videoFit }` (transfer `[canvas]`)
-      - `{ type: 'tick', nowMs }`
+      - `{ type: 'init', sourceId, startTimeSec, speed, canvas: null, viewportW, viewportH, dpr, videoFit }` (Worker creates its own `OffscreenCanvas` for `ImageBitmap` transfer)
+      - `{ type: 'tick', nowMs }` (Worker samples Worker-local `performance.now()`)
       - `{ type: 'set-speed', speed }`
-      - `{ type: 'pause' }` / `{ type: 'resume' }` / `{ type: 'seek', timeSec }`
+      - `{ type: 'pause' }` / `{ type: 'resume' }` / `{ type: 'pause-for-switch' }` / `{ type: 'resume-after-switch' }` / `{ type: 'seek', timeSec }`
       - `{ type: 'resize', viewportW, viewportH, dpr, videoFit }`
-      - `{ type: 'set-audio-enabled', enabled }`
       - `{ type: 'tab-hidden', hidden }`
       - `{ type: 'destroy' }`
       - `{ type: 'get-stats', reqId }`
     - Outbound (worker -> controller):
-      - `{ type: 'ready', ptsSec, codec, width, height, scaleFactor }` (emitted once the first GOP is decoded and painted!)
+      - `{ type: 'ready', ptsSec, codec, width, height, scaleFactor }` (emitted once the first GOP is decoded and painted)
+      - `{ type: 'quality-switch-start', initId, ptsSec }` / `{ type: 'quality-switch-ready', ptsSec, codec, width, height, scaleFactor }`
+      - `{ type: 'buffering', buffering, ptsSec }`
+      - `{ type: 'frame', bitmap, ptsSec }` (transfers `[bitmap]` `ImageBitmap` to `bitmaprenderer` `<canvas>`)
+      - `{ type: 'audio-flush', epoch, mediaTimeUs }` / `{ type: 'audio-block', epoch, seq, startMediaTimeUs, endMediaTimeUs, durationSec, sampleRate, numberOfChannels, numberOfFrames, channels }` (transfers planar `Float32Array` buffers)
       - `{ type: 'fallback', reason, ptsSec }`
       - `{ type: 'need-earlier-history', targetTimeSec, earliestBufferedSec }`
       - `{ type: 'reach-start', ptsSec: 0 }`
-      - `{ type: 'telemetry', stats, reqId? }` (`{ activeTier, fps, ptsSec, bufferEarliest, bufferLatest, compressedBytes, nv12Bytes, scaleFactor, openVideoFrames, closedVideoFrames, leakedVideoFrames, drops, stalls, codec, gopCount }`)
+      - `{ type: 'telemetry', stats, reqId? }` (`{ activeTier, fps, ptsSec, bufferEarliest, bufferLatest, compressedBytes, nv12Bytes, scaleFactor, openVideoFrames, closedVideoFrames, leakedVideoFrames, drops, stalls, buffering, qualitySwitching, tickCount, avgCopyMs, avgRenderMs, maxTickGapMs, codec, videoCodec, audioTrackCaptured, audioCodec, audioError, decodedAudioBlocks, gopCount }`)
 5.  **`gop-worker.js` <-> `ReverseAudioSinkProcessor` (`reverse-audio-worklet.js`) via `audioPort` (uses `this.rate`, NOT `this.playbackRate`, to satisfy ESLint single-write rule):**
     - Inbound: `{ type: 'connect', port }` (transfers `[port]`), `{ type: 'push', epoch, sequence, headMediaTimeUs, direction: -1, sampleRate, numberOfChannels, numberOfFrames, samples: Float32Array }` (transfers `[samples.buffer]`), `{ type: 'flush', epoch, mediaTimeUs }`, `{ type: 'rate', epoch, rate }`, `{ type: 'close' }`.
     - Outbound: `{ type: 'status', epoch, mediaTimeUs, contextTime, effectiveRate, bufferedDuration, lastConsumedSequence, starved }`.
@@ -195,7 +206,8 @@ src/core/action-handler.js                              - hosts same-origin Audi
 - `isDisabled(): boolean`
 - `hasDrm(video: HTMLMediaElement): boolean`
 - `getSourceIdForVideo(video: HTMLMediaElement): string | null`
-- `attachPort(sourceId: string, port: MessagePort): { attached: boolean, hasVideoInit: boolean }` (replays buffered tracks/segments for `sourceId` send-only, then streams live appends; if `hasVideoInit === false`, `ReverseController` immediately drops to Tier 2 with `reason: 'no-init-segment'`)
+- `attachPort(sourceId: string, port: MessagePort): { attached: boolean, hasVideoInit: boolean, hasAudioInit: boolean }` (replays buffered tracks/segments for `sourceId` send-only while keeping the 32 MiB ring buffer warm across detach/re-attach)
+- `getTrackSummary(sourceId: string): { tracks: Array<{kind, mimeType}>, hasVideoInit: boolean, hasAudioInit: boolean }`
 - `detachPort(sourceId: string): void`
 
 ### Key Subsystems & Exact Algorithms
@@ -263,10 +275,11 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 #### 3. `SegmentStore` (`src/reverse/segment-store.js`)
 
 - Handles ISOBMFF extended 64-bit size (`size === 1`) and EOF box (`size === 0`), splitting `ftyp`/`moov` init from `moof` media using `.slice()`.
-- Handles WebM EBML header (`0x1A45DFA3`) + `Info` + `Tracks` splitting from `Cluster` (`0x1F43B675`) using `.slice()`.
-- Per-`trackId` pending byte-reassembly buffer holds trailing incomplete boxes across `appendBuffer()` calls until a complete box/cluster arrives.
-- Deduplicates byte-identical init segments per `trackId` (reuses existing `initId`).
-- `setSegmentRange(segSeq, startSec, endSec)` updates segment bounds after demux; duplicate overlapping `[startSec, endSec]` segments for same `initId` replace older bytes.
+- Handles WebM EBML header (`0x1A45DFA3`) + `Info` + `Tracks` splitting from `Cluster` (`0x1F43B675`) using `.slice()`, reading finite EBML Cluster VINT sizes (`readEbmlVint`) to buffer split Clusters across `appendBuffer()` calls.
+- Per-`trackId` pending byte-reassembly buffer holds trailing incomplete boxes/clusters across `appendBuffer()` calls until a complete box/cluster arrives (`discardPending(trackId)` drops aborted partial bytes on `SourceBuffer.abort()`).
+- Deduplicates byte-identical init segments per `trackId` (reuses existing `initId`), and emits `{ initChanged: true, initId, prevInitId, trackId, kind, isInitMarker: true }` when a track's active init changes.
+- `setSegmentRange(segSeq, startSec, endSec)` updates segment bounds after demux; duplicate/superseded overlapping non-pinned segments replace older bytes (including across differing `initId`s so qualities never interleave in `buildGops()`).
+- `removeTrack(trackId)` drops unpinned segments of a removed `SourceBuffer` while preserving pinned GOPs until unpinned.
 - `pinSegments(segSeqs)` / `unpinSegments(segSeqs)` protect `slotA`, `slotB`, and in-flight decodes.
 - **Eviction (`evictToBudget(activeTimeSec)`):**
   1. Evict non-pinned segments with `startSec !== null && startSec > activeTimeSec` sorted by `startSec` **descending** (furthest future first).
@@ -280,7 +293,9 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 - **MP4 / fMP4:** caches `initInput = new Input({ source: new BufferSource(initBytes), formats: [MP4] })`, demuxes each segment with `new Input({ source: new BufferSource(mediaBytes), formats: [MP4], initInput })`.
 - **WebM:** streams `[initBytes, clusterBytes]` logically via zero-copy `CustomSource` into `new Input({ source, formats: [WEBM] })` (does NOT pass `initInput`, because `mediabunny`'s `WebMInputFormat` requires EBML header bytes at offset 0).
 - Always calls `input.dispose()` in `finally` and on `initId` eviction.
-- Handles `packet.duration === null || 0` via neighbor PTS delta fallback (default `1/30 s`).
+- Handles `packet.duration === null || 0` via neighbor PTS delta fallback (default `1/30 s` video, `21.333 ms` audio).
+- Clones `config.description` `Uint8Array` slices before caching `videoConfig`/`audioConfig` so downstream transfers never detach/corrupt cached `OpusHead`/`avcC`/`esds` descriptors.
+- When `includeEmbeddedAudio` is true on a muxed `video` segment (no separate `audio` `SourceBuffer`), extracts embedded audio packets best-effort without failing video demux.
 - Applies `timestampOffsetSec` when `mode === 'sequence'` or container PTS needs offsetting.
 - **Cross-segment GOP assembly (`buildGops(chunks)`):** demuxes each segment once into `EncodedChunkRecord[]`, stitches consecutive `segSeq` records sharing the same `initId`, splits at every `type === 'key'`, and discards orphan leading delta frames before the first keyframe.
 
@@ -315,19 +330,26 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 - Pre-allocated textures updated with `gl.texSubImage2D` (handling `UNPACK_ALIGNMENT = 1`).
 - `webglcontextlost` marks lost and schedules a 1000 ms recovery timeout -> emits `webgl-context-lost` fallback if not restored.
 
-#### 7. Reversed Audio (`reverse-audio-worklet.js` + `reverse-host.js`)
+#### 7. Reversed Audio (Top-Level `AudioContext` in `ReverseController` + `gop-worker.js`)
 
-- Same-origin `AudioContext` + `GainNode` (synced to `video.volume` and mute) + `AudioWorkletNode` (`'vsc-reverse-audio-sink'`) inside `reverse-host.html`.
-- Active only in Tier 1 when `audioEnabled === true` and `-2.0 <= speed <= -0.25`.
-- Calls `audioContext.resume()` on user-initiated transitions; runs silent/wall-clock if `state !== 'running'`.
-- Worker decodes 16-frame forward batches + 2 preroll frames with monotonically increasing synthetic timestamps, discards the 2 preroll outputs by synthetic timestamp, copies with `{ format: 'f32-planar' }`, reverses each channel plane in-place, closes `AudioData` immediately, and transfers reversed batches with `headMediaTimeUs = timestampUs + durationUs`, `direction = -1`.
-- Flushes worklet queue (`epoch++`) on seek, pause, leaving `[-2.0, -0.25]`, or exit. Rebuilds `AudioContext`/worklet node cleanly on ABR `sampleRate`/`channelCount` changes.
+- Active in Tier 1 when `reverseAudioEnabled === true` and `-2.0 <= speed <= -0.25` (legacy `reverse-audio-worklet.js` remains built on disk and supported via explicit `attachAudioPort()`, but live playback defaults to `useMainAudio = true`).
+- `ReverseController._ensureTopLevelAudio()` creates/resumes the top-level page `AudioContext` + `GainNode` synchronously inside the user's hotkey/click handler (`setSpeed()` / `togglePause()`), guaranteeing autoplay unlock across Chrome and Brave. `GainNode.gain.value` tracks `video.volume` and `savedMuted` live (ignoring the synthetic `video.muted = true` used to silence native `<video>`).
+- `gop-worker.js` decodes both separate `audio/` `SourceBuffer`s (YouTube WebM Opus `itag 251` including negative pre-skip timestamps, and fMP4 AAC `itag 140`) and embedded audio tracks inside muxed `video/` segments when no separate audio track exists. It caches `AudioDecoder.isConfigSupported()` per `initId`, deduplicates/sorts packets ascending, feeds 16-frame forward batches + 2 discarded preroll frames with synthetic monotonic timestamps, copies via `f32-planar` (falling back to interleaved `f32` de-interleaving if needed), reverses each channel plane, clears `audioMetaQueue` in `finally`, stitches `[newest..oldest]` into one contiguous planar `Float32Array[]` `audio-block` (~200–400 ms), and transfers zero-copy over `mainPort`.
+- `ReverseController._scheduleAudioBlock()` drops stale blocks whose `startMediaTimeUs / 1e6 > playheadSec + 0.5` (preserving upcoming reverse lookahead blocks **below** `playheadSec`), schedules gapless `AudioBufferSourceNode`s using `node.playbackRate.setValueAtTime(absRate, ctx.currentTime)`, and flushes active nodes on seek, pause, buffering, quality switch, or `audio-flush` epoch bump.
+
+#### 7b. YouTube Player UI Sync (`src/reverse/youtube-ui-sync.js`)
+
+- Detects `.html5-video-player` ancestor; mirrors `.ytp-time-current` (`formatMediaTime()` supporting `H:MM:SS` and `M:SS`), `.ytp-play-progress` (`scaleX`), and `.ytp-scrubber-container` (`translateX`) at ~8 Hz (`125 ms`) from live `ptsSec` without hammering `video.currentTime`.
+- Mirrors `.ytp-play-button` SVG `<path>` `d`, `aria-label`, `title`, `data-title-no-tooltip`, `.playing-mode`/`.paused-mode` on `.html5-video-player`, and hides `.ytp-pause-overlay` reversibly while reversing.
+- Capture-phase click/pointer handlers intercept `.ytp-play-button`, video canvas clicks, and `.ytp-progress-bar` clicks/drags to toggle reverse play/pause or seek the reverse engine cleanly while leaving settings/quality/volume/mute/captions/fullscreen/next/prev/VSC badge clicks untouched.
+- Restores every mutated DOM attribute, class, text, transform, and overlay display cleanly in `restore()`.
 
 #### 8. `SeekFallback` (Tier 2, `src/reverse/seek-fallback.js`)
 
 - Generation token (`this.gen++`) invalidates stale `seeked` / watchdog callbacks on `stop()`, `pause()`, `seekTo()`, or `handleVisibilityChange(true)`.
 - Uses `video.fastSeek(nextTime)` at `speed <= -4x`; after `seeked`, if `video.currentTime >= prevPlayhead - 0.001` (stuck on same keyframe), retries with exact `video.currentTime = Math.max(0, prevPlayhead - Math.max(0.5, Math.abs(speed) * dtSec))`.
 - Always updates `playhead = video.currentTime` after `seeked` when moving strictly backward, clamps `dtSec <= 0.25`, stops cleanly at `00:00`.
+- `seekWatchdogMs = 2000`: when the watchdog fires while `video.readyState < 3`, holds `playheadSec` steady (no clock drift), emits `onBufferingChange(true)`, and waits for `canplay`/`seeked` to auto-resume cleanly.
 
 ## Alternatives Considered
 

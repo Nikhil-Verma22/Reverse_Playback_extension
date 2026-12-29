@@ -121,8 +121,8 @@ describe('SeekFallback (Tier 2)', () => {
     const first = video.currentTime;
     expect(first).toBeLessThan(10);
 
-    // Do not fire seeked; watchdog (1500ms) advances anyway
-    await vi.advanceTimersByTimeAsync(1550);
+    // Do not fire seeked; watchdog (2000ms) advances anyway when readyState >= 3
+    await vi.advanceTimersByTimeAsync(2050);
     expect(fallback.getPlayheadSec()).toBeCloseTo(first, 3);
     fallback.stop();
   });

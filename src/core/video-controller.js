@@ -37,6 +37,8 @@ class VideoController {
     this.logicalSpeed = this.video.playbackRate;
     this.reverseActive = false;
     this.reverseController = null;
+    this._forwardRecoveryTimer = null;
+    this._forwardRecoveryClear = null;
 
     // Attach controller to video element first (needed for adjustSpeed)
     target.vsc = this;
@@ -285,7 +287,11 @@ class VideoController {
       mediaEventAction.call(this, event);
     };
     this.handleMediaInit = (event) => {
-      this.reverseController?.handleNavigation();
+      if (this.reverseController?.handleMediaReset) {
+        this.reverseController.handleMediaReset();
+      } else {
+        this.reverseController?.handleNavigation();
+      }
       this.syncSourceAvailability();
       this.arbitration.clearEchoTransaction(this.video);
       this.arbitration.classifier?.observeMediaInit(this.video, event.timeStamp);
@@ -293,7 +299,11 @@ class VideoController {
     // `emptied` is the only signal when a page unloads media by clearing the
     // source and calling load(): no `loadstart` follows, because nothing loads.
     this.handleEmptied = () => {
-      this.reverseController?.handleNavigation();
+      if (this.reverseController?.handleMediaReset) {
+        this.reverseController.handleMediaReset();
+      } else {
+        this.reverseController?.handleNavigation();
+      }
       this.syncSourceAvailability();
     };
 
@@ -368,6 +378,7 @@ class VideoController {
    * @param {number} speed - Logical speed <= 0
    */
   activateReverse(speed) {
+    this.clearForwardRecovery();
     if (!this.reverseController && window.VSC.ReverseController) {
       this.reverseController = new window.VSC.ReverseController(this.video, this, this.config);
     }
@@ -375,6 +386,62 @@ class VideoController {
     this.logicalSpeed = speed;
     this.arbitration?.syncReverseMode?.(this.video);
     this.reverseController?.setSpeed(speed);
+  }
+
+  /**
+   * Schedule a single safe recovery nudge after exiting reverse back to forward
+   * playback so a quality-switch gap never leaves <video> spinning indefinitely.
+   */
+  scheduleForwardRecovery() {
+    this.clearForwardRecovery();
+    const delayMs = window.VSC.ReverseConstants?.REVERSE_DEFAULTS?.forwardRecoveryTimeoutMs ?? 1200;
+    const clear = () => this.clearForwardRecovery();
+    this._forwardRecoveryClear = clear;
+    this.video.addEventListener?.('playing', clear, { once: true });
+    this.video.addEventListener?.('canplay', clear, { once: true });
+    this.video.addEventListener?.('pause', clear, { once: true });
+    this._forwardRecoveryTimer = setTimeout(() => {
+      this.clearForwardRecovery();
+      if (this.reverseActive || this.video.paused) {
+        return;
+      }
+      const rs = Number.isFinite(this.video.readyState) ? this.video.readyState : 4;
+      const b = this.video.buffered;
+      if (rs < 3 && b && b.length > 0) {
+        try {
+          const cur = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
+          let target = b.start(0);
+          for (let i = 0; i < b.length; i++) {
+            const s = b.start(i);
+            const e = b.end(i);
+            if (cur >= s && cur <= e) {
+              target = cur + 0.05 <= e ? cur + 0.05 : s;
+              break;
+            }
+          }
+          this.video.currentTime = Math.max(0, target);
+          const p = this.video.play?.();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {});
+          }
+        } catch {
+          // ignore recovery error on detached/mock video
+        }
+      }
+    }, delayMs);
+  }
+
+  clearForwardRecovery() {
+    if (this._forwardRecoveryTimer !== null) {
+      clearTimeout(this._forwardRecoveryTimer);
+      this._forwardRecoveryTimer = null;
+    }
+    if (this._forwardRecoveryClear) {
+      this.video.removeEventListener?.('playing', this._forwardRecoveryClear);
+      this.video.removeEventListener?.('canplay', this._forwardRecoveryClear);
+      this.video.removeEventListener?.('pause', this._forwardRecoveryClear);
+      this._forwardRecoveryClear = null;
+    }
   }
 
   /**
@@ -396,6 +463,7 @@ class VideoController {
    */
   remove() {
     window.VSC.logger.debug('Removing VideoController');
+    this.clearForwardRecovery();
 
     if (this.reverseController) {
       this.reverseController.destroy();

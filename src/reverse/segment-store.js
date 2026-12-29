@@ -169,8 +169,42 @@ function parseIsobmffStream(buffer) {
 }
 
 /**
+ * Read an EBML variable-size integer (VINT) representing an element payload size.
+ * Returns `{ length, value }` or `null` if incomplete. `value === -1` denotes unknown size.
+ */
+function readEbmlVint(bytes, off) {
+  if (off >= bytes.byteLength) {
+    return null;
+  }
+  const first = bytes[off];
+  if (first === 0) {
+    return null;
+  }
+  let length = 1;
+  let mask = 0x80;
+  while ((first & mask) === 0 && length <= 8) {
+    length += 1;
+    mask >>= 1;
+  }
+  if (length > 8 || off + length > bytes.byteLength) {
+    return null;
+  }
+  let value = first & (mask - 1);
+  let allOnes = value === mask - 1;
+  for (let i = 1; i < length; i++) {
+    const b = bytes[off + i];
+    if (b !== 0xff) {
+      allOnes = false;
+    }
+    value = value * 256 + b;
+  }
+  return { length, value: allOnes ? -1 : value };
+}
+
+/**
  * Split WebM EBML init header (EBML + Segment + Info + Tracks) from Cluster
- * payloads (starting at 0x1F 0x43 0xB6 0x75). Always slices owned copies.
+ * payloads (starting at 0x1F 0x43 0xB6 0x75). Always slices owned copies and
+ * retains incomplete finite-size Clusters across split appendBuffer() calls.
  */
 function parseWebmStream(buffer) {
   const parts = [];
@@ -191,21 +225,41 @@ function parseWebmStream(buffer) {
   }
 
   let clusterStart = firstClusterIdx >= 0 ? firstClusterIdx : ebmlIdx < 0 ? 0 : -1;
+  let remainder = null;
   if (clusterStart >= 0 && buffer.byteLength > clusterStart) {
-    // Emit each complete Cluster, or the trailing Cluster chunk directly
     while (clusterStart < buffer.byteLength) {
       const nextIdx = findSequence(buffer, WEBM_CLUSTER_ID, clusterStart + 4);
       if (nextIdx >= 0) {
         parts.push({ isInit: false, bytes: buffer.slice(clusterStart, nextIdx) });
         clusterStart = nextIdx;
-      } else {
-        parts.push({ isInit: false, bytes: buffer.slice(clusterStart) });
-        break;
+        continue;
       }
+      // Check finite EBML Cluster size so partial split Clusters wait for remaining bytes.
+      const sizeVint = readEbmlVint(buffer, clusterStart + 4);
+      if (sizeVint && sizeVint.value >= 0) {
+        const expectedEnd = clusterStart + 4 + sizeVint.length + sizeVint.value;
+        if (expectedEnd > buffer.byteLength) {
+          remainder = buffer.slice(clusterStart);
+          break;
+        }
+        parts.push({ isInit: false, bytes: buffer.slice(clusterStart, expectedEnd) });
+        if (expectedEnd >= buffer.byteLength) {
+          break;
+        }
+        clusterStart = expectedEnd;
+        const moreIdx = findSequence(buffer, WEBM_CLUSTER_ID, clusterStart);
+        if (moreIdx < 0) {
+          break;
+        }
+        clusterStart = moreIdx;
+        continue;
+      }
+      parts.push({ isInit: false, bytes: buffer.slice(clusterStart) });
+      break;
     }
   }
 
-  return { parts, remainder: null };
+  return { parts, remainder };
 }
 
 function detectFormat(mimeType, bytes) {
@@ -297,8 +351,19 @@ export class SegmentStore {
     const emitted = [];
     for (const part of parts) {
       if (part.isInit) {
+        const prevInitId = track.activeInitId;
         const initId = this._storeOrReuseInit(track, part.bytes);
         track.activeInitId = initId;
+        if (prevInitId && prevInitId !== initId) {
+          emitted.push({
+            initChanged: true,
+            initId,
+            prevInitId,
+            trackId: track.trackId,
+            kind: track.kind,
+            isInitMarker: true,
+          });
+        }
       } else {
         if (!track.activeInitId) {
           // Cannot associate media segment without an init segment.
@@ -357,7 +422,36 @@ export class SegmentStore {
   }
 
   /**
-   * Populate demuxed timestamp bounds and deduplicate overlapping re-fetches.
+   * Drop any half-appended incomplete bytes for a track after SourceBuffer.abort().
+   */
+  discardPending(trackId) {
+    const track = this.tracks.get(trackId);
+    if (track) {
+      track.pendingBytes = null;
+    }
+  }
+
+  /**
+   * Remove a detached SourceBuffer track while leaving any currently pinned GOPs
+   * intact until unpinned.
+   */
+  removeTrack(trackId) {
+    const track = this.tracks.get(trackId);
+    if (!track) {
+      return;
+    }
+    this.tracks.delete(trackId);
+    for (const [segSeq, seg] of [...this.segments]) {
+      if (seg.trackId === trackId && seg.pinCount === 0) {
+        this._deleteSegment(segSeq);
+      }
+    }
+  }
+
+  /**
+   * Populate demuxed timestamp bounds and deduplicate overlapping re-fetches
+   * (including across quality-switch initId changes so old and new qualities
+   * never interleave in buildGops()).
    */
   setSegmentRange(segSeq, startSec, endSec) {
     const seg = this.segments.get(segSeq);
@@ -367,17 +461,30 @@ export class SegmentStore {
     seg.startSec = startSec;
     seg.endSec = endSec;
 
-    // Remove older non-pinned duplicate with identical initId and overlapping range
+    // Remove older non-pinned duplicate/superseded segment covering the same window
     for (const [otherSeq, other] of this.segments) {
       if (
-        otherSeq !== segSeq &&
-        other.pinCount === 0 &&
-        other.initId === seg.initId &&
-        other.startSec !== null &&
-        other.endSec !== null &&
-        Math.abs(other.startSec - startSec) < 0.05 &&
-        Math.abs(other.endSec - endSec) < 0.05
+        otherSeq === segSeq ||
+        other.pinCount !== 0 ||
+        other.sourceId !== seg.sourceId ||
+        other.kind !== seg.kind ||
+        other.startSec === null ||
+        other.endSec === null
       ) {
+        continue;
+      }
+      const sameInitDup =
+        other.initId === seg.initId &&
+        Math.abs(other.startSec - startSec) < 0.05 &&
+        Math.abs(other.endSec - endSec) < 0.05;
+      const newerInitOverlap =
+        other.initId !== seg.initId &&
+        otherSeq < segSeq &&
+        other.startSec < endSec - 0.05 &&
+        other.endSec > startSec + 0.05 &&
+        other.startSec >= startSec - 0.1 &&
+        other.endSec <= endSec + 0.1;
+      if (sameInitDup || newerInitOverlap) {
         this._deleteSegment(otherSeq);
       }
     }

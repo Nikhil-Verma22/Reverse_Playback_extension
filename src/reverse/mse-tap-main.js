@@ -93,6 +93,18 @@
     return false;
   }
 
+  function bytesEqual(a, b) {
+    if (!a || !b || a.byteLength !== b.byteLength) {
+      return false;
+    }
+    for (let i = 0; i < a.byteLength; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function getOrCreateSourceId(ms) {
     let id = mediaSourceIds.get(ms);
     if (!id) {
@@ -101,12 +113,14 @@
       sources.set(id, {
         sourceId: id,
         tracks: new Map(),
+        lastInitByTrack: new Map(),
         port: null,
         queue: [],
         mediaBytes: 0,
         initBytes: 0,
         hasDrm: false,
         sawVideoInit: false,
+        sawAudioInit: false,
         eos: false,
       });
     }
@@ -125,8 +139,42 @@
 
   function clearSourceBuffers(state) {
     state.queue.length = 0;
+    state.lastInitByTrack.clear();
     state.mediaBytes = 0;
     state.initBytes = 0;
+    state.sawVideoInit = false;
+    state.sawAudioInit = false;
+  }
+
+  function removeTrackFromQueue(state, trackId) {
+    for (let i = state.queue.length - 1; i >= 0; i--) {
+      const item = state.queue[i];
+      if (item.trackId === trackId) {
+        if (item.isInit) {
+          state.initBytes -= item.bytes.byteLength;
+        } else {
+          state.mediaBytes -= item.bytes.byteLength;
+        }
+        state.queue.splice(i, 1);
+      }
+    }
+    state.lastInitByTrack.delete(trackId);
+    state.tracks.delete(trackId);
+  }
+
+  function postToPort(state, message, transfer) {
+    if (!state?.port) {
+      return;
+    }
+    try {
+      if (transfer && transfer.length > 0) {
+        state.port.postMessage(message, transfer);
+      } else {
+        state.port.postMessage(message);
+      }
+    } catch {
+      state.port = null;
+    }
   }
 
   function clearAllBuffers() {
@@ -182,6 +230,7 @@
               mode: entry.mode,
               timestampOffset: entry.timestampOffset,
               seq: entry.seq,
+              initChanged: Boolean(entry.initChanged),
               bytes: copy.buffer,
             },
             [copy.buffer]
@@ -267,8 +316,12 @@
       const origCreate = URL.createObjectURL;
       URL.createObjectURL = function (obj) {
         const url = origCreate.apply(this, arguments);
-        if (!disabled && isMediaSourceLike(obj) && typeof url === 'string') {
-          rememberBlobUrl(url, getOrCreateSourceId(obj));
+        try {
+          if (!disabled && isMediaSourceLike(obj) && typeof url === 'string') {
+            rememberBlobUrl(url, getOrCreateSourceId(obj));
+          }
+        } catch {
+          // Never interfere with page object URL creation.
         }
         return url;
       };
@@ -277,10 +330,14 @@
     if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       const origRevoke = URL.revokeObjectURL;
       URL.revokeObjectURL = function (url) {
-        // Retain revoked mapping so late reverse activation can still match video.currentSrc.
-        const entry = blobUrlToSource.get(url);
-        if (entry) {
-          entry.revoked = true;
+        try {
+          // Retain revoked mapping so late reverse activation can still match video.currentSrc.
+          const entry = blobUrlToSource.get(url);
+          if (entry) {
+            entry.revoked = true;
+          }
+        } catch {
+          // Never interfere with page revokeObjectURL.
         }
         return origRevoke.apply(this, arguments);
       };
@@ -295,10 +352,14 @@
           enumerable: srcObjDesc.enumerable,
           get: srcObjDesc.get,
           set: function (val) {
-            if (!disabled && isMediaSourceLike(val)) {
-              elementSourceIds.set(this, getOrCreateSourceId(val));
-            } else if (val === null) {
-              elementSourceIds.delete(this);
+            try {
+              if (!disabled && isMediaSourceLike(val)) {
+                elementSourceIds.set(this, getOrCreateSourceId(val));
+              } else if (val === null) {
+                elementSourceIds.delete(this);
+              }
+            } catch {
+              // Never break native srcObject assignment.
             }
             srcObjDesc.set.call(this, val);
           },
@@ -309,10 +370,14 @@
       if (typeof HTMLMediaElement.prototype.setMediaKeys === 'function') {
         const origSetMediaKeys = HTMLMediaElement.prototype.setMediaKeys;
         HTMLMediaElement.prototype.setMediaKeys = function (keys) {
-          if (keys !== null && keys !== undefined) {
-            markElementDrm(this);
-          } else {
-            drmElements.delete(this);
+          try {
+            if (keys !== null && keys !== undefined) {
+              markElementDrm(this);
+            } else {
+              drmElements.delete(this);
+            }
+          } catch {
+            // Never interfere with EME calls.
           }
           return origSetMediaKeys.apply(this, arguments);
         };
@@ -323,14 +388,18 @@
     document.addEventListener(
       'encrypted',
       (event) => {
-        if (event.target && event.target.tagName === 'VIDEO') {
-          markElementDrm(event.target);
+        try {
+          if (event.target && event.target.tagName === 'VIDEO') {
+            markElementDrm(event.target);
+          }
+        } catch {
+          // ignore
         }
       },
       true
     );
 
-    // 5. MediaSource / ManagedMediaSource addSourceBuffer & endOfStream
+    // 5. MediaSource / ManagedMediaSource addSourceBuffer, removeSourceBuffer & endOfStream
     const msProtos = [];
     if (typeof MediaSource !== 'undefined' && MediaSource.prototype) {
       msProtos.push(MediaSource.prototype);
@@ -347,90 +416,176 @@
         const origAdd = proto.addSourceBuffer;
         proto.addSourceBuffer = function (mimeType) {
           const sb = origAdd.apply(this, arguments);
-          if (!disabled) {
-            const sourceId = getOrCreateSourceId(this);
-            const state = sources.get(sourceId);
-            const trackId = `tr-${nextTrackId++}`;
-            const kind = /^audio\//i.test(String(mimeType)) ? 'audio' : 'video';
-            const trackMeta = { sourceId, trackId, kind, mimeType: String(mimeType || '') };
-            sourceBufferMeta.set(sb, trackMeta);
-            if (state) {
-              state.tracks.set(trackId, trackMeta);
-              if (state.port) {
-                try {
-                  state.port.postMessage({
-                    type: 'register-track',
-                    sourceId,
-                    trackId,
-                    kind,
-                    mimeType: trackMeta.mimeType,
-                  });
-                } catch {
-                  state.port = null;
-                }
+          try {
+            if (!disabled && sb) {
+              const sourceId = getOrCreateSourceId(this);
+              const state = sources.get(sourceId);
+              const trackId = `tr-${nextTrackId++}`;
+              const kind = /^audio\//i.test(String(mimeType)) ? 'audio' : 'video';
+              const trackMeta = { sourceId, trackId, kind, mimeType: String(mimeType || '') };
+              sourceBufferMeta.set(sb, trackMeta);
+              if (state) {
+                state.tracks.set(trackId, trackMeta);
+                postToPort(state, {
+                  type: 'register-track',
+                  sourceId,
+                  trackId,
+                  kind,
+                  mimeType: trackMeta.mimeType,
+                });
               }
             }
+          } catch {
+            // Never corrupt MediaSource.addSourceBuffer return value or state.
           }
           return sb;
+        };
+      }
+
+      if (typeof proto.removeSourceBuffer === 'function') {
+        const origRemoveSb = proto.removeSourceBuffer;
+        proto.removeSourceBuffer = function (sb) {
+          try {
+            const meta = sb ? sourceBufferMeta.get(sb) : null;
+            if (meta) {
+              const state = sources.get(meta.sourceId);
+              if (state) {
+                removeTrackFromQueue(state, meta.trackId);
+                postToPort(state, {
+                  type: 'track-removed',
+                  sourceId: meta.sourceId,
+                  trackId: meta.trackId,
+                  kind: meta.kind,
+                });
+              }
+              sourceBufferMeta.delete(sb);
+            }
+          } catch {
+            // Never block native removeSourceBuffer.
+          }
+          return origRemoveSb.apply(this, arguments);
         };
       }
 
       if (typeof proto.endOfStream === 'function') {
         const origEos = proto.endOfStream;
         proto.endOfStream = function () {
-          const id = mediaSourceIds.get(this);
-          const state = id ? sources.get(id) : null;
-          if (state) {
-            state.eos = true;
-            if (state.port) {
-              try {
-                state.port.postMessage({ type: 'eos', sourceId: id });
-              } catch {
-                state.port = null;
-              }
+          try {
+            const id = mediaSourceIds.get(this);
+            const state = id ? sources.get(id) : null;
+            if (state) {
+              state.eos = true;
+              postToPort(state, { type: 'eos', sourceId: id });
             }
+          } catch {
+            // Never block native endOfStream.
           }
           return origEos.apply(this, arguments);
         };
       }
     }
 
-    // 6. SourceBuffer.prototype.appendBuffer
-    if (
-      typeof SourceBuffer !== 'undefined' &&
-      typeof SourceBuffer.prototype.appendBuffer === 'function'
-    ) {
-      const origAppend = SourceBuffer.prototype.appendBuffer;
-      SourceBuffer.prototype.appendBuffer = function (data) {
-        if (!disabled) {
-          const meta = sourceBufferMeta.get(this);
-          if (meta) {
-            const state = sources.get(meta.sourceId);
-            if (state && !state.hasDrm) {
-              const bytes = cloneAppendBuffer(data);
-              if (bytes && bytes.byteLength > 0) {
-                const isInit = looksLikeInitSegment(bytes);
-                if (isInit && meta.kind === 'video') {
-                  state.sawVideoInit = true;
+    // 6. SourceBuffer.prototype.appendBuffer / abort / remove
+    if (typeof SourceBuffer !== 'undefined') {
+      if (typeof SourceBuffer.prototype.appendBuffer === 'function') {
+        const origAppend = SourceBuffer.prototype.appendBuffer;
+        SourceBuffer.prototype.appendBuffer = function (data) {
+          try {
+            if (!disabled) {
+              const meta = sourceBufferMeta.get(this);
+              if (meta) {
+                const state = sources.get(meta.sourceId);
+                if (state && !state.hasDrm) {
+                  const bytes = cloneAppendBuffer(data);
+                  if (bytes && bytes.byteLength > 0) {
+                    const isInit = looksLikeInitSegment(bytes);
+                    let initChanged = false;
+                    if (isInit) {
+                      const prevInit = state.lastInitByTrack.get(meta.trackId);
+                      initChanged = Boolean(prevInit && !bytesEqual(prevInit, bytes));
+                      state.lastInitByTrack.set(meta.trackId, bytes);
+                      if (meta.kind === 'video') {
+                        state.sawVideoInit = true;
+                      } else {
+                        state.sawAudioInit = true;
+                      }
+                    }
+                    sendOrQueue(state, {
+                      type: 'append',
+                      sourceId: meta.sourceId,
+                      trackId: meta.trackId,
+                      kind: meta.kind,
+                      mimeType: meta.mimeType,
+                      mode: this.mode || 'segments',
+                      timestampOffset: Number.isFinite(this.timestampOffset)
+                        ? this.timestampOffset
+                        : 0,
+                      seq: nextSeq++,
+                      isInit,
+                      initChanged,
+                      bytes,
+                    });
+                  }
                 }
-                sendOrQueue(state, {
-                  type: 'append',
+              }
+            }
+          } catch {
+            // Never swallow or break YouTube's appendBuffer() call.
+          }
+          return origAppend.apply(this, arguments);
+        };
+      }
+
+      if (typeof SourceBuffer.prototype.abort === 'function') {
+        const origAbort = SourceBuffer.prototype.abort;
+        SourceBuffer.prototype.abort = function () {
+          try {
+            if (!disabled) {
+              const meta = sourceBufferMeta.get(this);
+              const state = meta ? sources.get(meta.sourceId) : null;
+              if (meta && state && !state.hasDrm) {
+                postToPort(state, {
+                  type: 'sb-abort',
                   sourceId: meta.sourceId,
                   trackId: meta.trackId,
                   kind: meta.kind,
-                  mimeType: meta.mimeType,
-                  mode: this.mode || 'segments',
-                  timestampOffset: Number.isFinite(this.timestampOffset) ? this.timestampOffset : 0,
-                  seq: nextSeq++,
-                  isInit,
-                  bytes,
                 });
               }
             }
+          } catch {
+            // Never interfere with SourceBuffer.abort().
           }
-        }
-        return origAppend.apply(this, arguments);
-      };
+          return origAbort.apply(this, arguments);
+        };
+      }
+
+      if (typeof SourceBuffer.prototype.remove === 'function') {
+        const origRemove = SourceBuffer.prototype.remove;
+        SourceBuffer.prototype.remove = function (start, end) {
+          try {
+            if (!disabled) {
+              const meta = sourceBufferMeta.get(this);
+              const state = meta ? sources.get(meta.sourceId) : null;
+              if (meta && state && !state.hasDrm && Number.isFinite(start)) {
+                const safeEnd = Number.isFinite(end) ? end : start;
+                if (safeEnd - start >= 1.0) {
+                  postToPort(state, {
+                    type: 'sb-remove',
+                    sourceId: meta.sourceId,
+                    trackId: meta.trackId,
+                    kind: meta.kind,
+                    start,
+                    end: safeEnd,
+                  });
+                }
+              }
+            }
+          } catch {
+            // Never interfere with SourceBuffer.remove().
+          }
+          return origRemove.apply(this, arguments);
+        };
+      }
     }
 
     // 7. Kill-switch listener from ISOLATED content bridge
@@ -499,7 +654,22 @@
         port.postMessage({ type: 'eos', sourceId });
       }
 
-      return { attached: true, hasVideoInit: state.sawVideoInit };
+      return {
+        attached: true,
+        hasVideoInit: state.sawVideoInit,
+        hasAudioInit: state.sawAudioInit,
+      };
+    },
+    getTrackSummary: (sourceId) => {
+      const state = sources.get(sourceId);
+      if (!state) {
+        return { tracks: [], hasVideoInit: false, hasAudioInit: false };
+      }
+      return {
+        tracks: [...state.tracks.values()].map((t) => ({ kind: t.kind, mimeType: t.mimeType })),
+        hasVideoInit: state.sawVideoInit,
+        hasAudioInit: state.sawAudioInit,
+      };
     },
     detachPort: (sourceId) => {
       const state = sources.get(sourceId);

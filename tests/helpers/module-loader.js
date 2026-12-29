@@ -44,6 +44,7 @@ export async function loadCoreModules() {
   // Core controllers
   await import('../../src/reverse/constants.js');
   await import('../../src/reverse/seek-fallback.js');
+  await import('../../src/reverse/youtube-ui-sync.js');
   await import('../../src/reverse/reverse-controller.js');
   await import('../../src/core/action-handler.js');
   await import('../../src/core/video-controller.js');

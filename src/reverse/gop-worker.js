@@ -49,12 +49,18 @@ export class ReverseWorkerEngine {
 
     this.memoryBudgetMB = REVERSE_DEFAULTS.softMemoryMB;
     this.audioEnabled = true;
+    this.useMainAudio = io.useMainAudio ?? true;
     this.audioPort = null;
     this.audioEpoch = 0;
     this.audioSeq = 0;
     this.audioState = 'closed';
     this.audioAnchor = null;
     this.lastAudioAnchorAt = 0;
+    this.audioTrackCaptured = false;
+    this.audioCodec = null;
+    this.audioError = null;
+    this.decodedAudioBlocks = 0;
+    this.audioInitSupported = new Map();
 
     this.sourceId = null;
     this.renderer = null;
@@ -68,6 +74,9 @@ export class ReverseWorkerEngine {
     this._rate = -1.0;
     this.paused = false;
     this.hidden = false;
+    this.buffering = false;
+    this.qualitySwitching = false;
+    this.switchTargetInitId = null;
     this.hiddenCloseTimer = null;
     this.initialized = false;
     this.destroyed = false;
@@ -92,6 +101,7 @@ export class ReverseWorkerEngine {
     this.videoChunksBySeg = new Map();
     this.audioChunksBySeg = new Map();
     this.demuxQueue = Promise.resolve();
+    this.demuxPendingCount = 0;
     this.gops = [];
     this.videoEos = false;
 
@@ -175,6 +185,7 @@ export class ReverseWorkerEngine {
       }
     }
     this.audioPort = port;
+    this.useMainAudio = false;
     port.onmessage = (e) => {
       const msg = e.data;
       if (msg && msg.type === 'status' && msg.epoch === this.audioEpoch) {
@@ -196,11 +207,21 @@ export class ReverseWorkerEngine {
     this.audioState = state;
   }
 
+  _setBuffering(active) {
+    const next = Boolean(active);
+    if (this.buffering !== next) {
+      this.buffering = next;
+      this.postMain({ type: 'buffering', buffering: next, ptsSec: this.playheadSec });
+    }
+  }
+
   _audioActive() {
     return (
       this.audioEnabled &&
       !this.paused &&
       !this.hidden &&
+      !this.buffering &&
+      !this.qualitySwitching &&
       this._rate <= REVERSE_DEFAULTS.audioMaxSpeed &&
       this._rate >= REVERSE_DEFAULTS.audioMinSpeed
     );
@@ -210,11 +231,19 @@ export class ReverseWorkerEngine {
     this.audioEpoch += 1;
     this.audioSeq = 0;
     this.audioAnchor = null;
-    this.audioPort?.postMessage({
-      type: 'flush',
-      epoch: this.audioEpoch,
-      mediaTimeUs: Math.max(0, Math.round(mediaTimeUs)),
-    });
+    if (this.audioPort) {
+      this.audioPort.postMessage({
+        type: 'flush',
+        epoch: this.audioEpoch,
+        mediaTimeUs: Math.max(0, Math.round(mediaTimeUs)),
+      });
+    } else {
+      this.postMain({
+        type: 'audio-flush',
+        epoch: this.audioEpoch,
+        mediaTimeUs: Math.max(0, Math.round(mediaTimeUs)),
+      });
+    }
   }
 
   _setAudioWorkletRate(rate) {
@@ -235,7 +264,123 @@ export class ReverseWorkerEngine {
     }
     const emitted = this.store.appendSegment(msg);
     for (const seg of emitted) {
-      this.demuxQueue = this.demuxQueue.then(() => this._demuxOne(seg)).catch(() => {});
+      if (seg.isInitMarker) {
+        if (seg.kind === 'video' && this.initialized && seg.initId !== this.activeDecoderInitId) {
+          this._beginQualitySwitch(seg.initId);
+        } else if (seg.kind === 'audio' && seg.initId !== this.activeAudioInitId) {
+          this.activeAudioInitId = null;
+          this.audioNextTargetUs = this.playheadSec * 1e6;
+          this._flushAudioWorklet(this.audioNextTargetUs);
+        }
+        continue;
+      }
+      this.demuxPendingCount += 1;
+      this.demuxQueue = this.demuxQueue
+        .then(() => this._demuxOne(seg))
+        .catch(() => {})
+        .finally(() => {
+          this.demuxPendingCount = Math.max(0, this.demuxPendingCount - 1);
+        });
+    }
+  }
+
+  handleSbAbort(msg) {
+    if (this.destroyed || !msg?.trackId) {
+      return;
+    }
+    this.store.discardPending(msg.trackId);
+  }
+
+  handleSbRemove(msg) {
+    if (this.destroyed || msg?.kind !== 'video' || !this.initialized) {
+      return;
+    }
+    // Wide SourceBuffer.remove() commonly precedes a quality switch. Pause clock
+    // progression cleanly without destroying Worker or erasing our reverse history.
+    const span = (msg.end ?? 0) - (msg.start ?? 0);
+    if (span >= 1.0 && msg.start <= this.playheadSec && msg.end >= this.playheadSec) {
+      this._setBuffering(true);
+      this.basePtsSec = this.playheadSec;
+      this.baseWallMs = performance.now();
+    }
+  }
+
+  handleTrackRemoved(msg) {
+    if (this.destroyed || !msg?.trackId) {
+      return;
+    }
+    this.store.removeTrack(msg.trackId);
+    for (const key of [...this.videoChunksBySeg.keys()]) {
+      if (!this.store.segments.has(key)) {
+        this.videoChunksBySeg.delete(key);
+      }
+    }
+    for (const key of [...this.audioChunksBySeg.keys()]) {
+      if (!this.store.segments.has(key)) {
+        this.audioChunksBySeg.delete(key);
+      }
+    }
+    if (msg.kind === 'video' && this.initialized) {
+      this.generation += 1;
+      this._releaseSlot(this.activeSlot);
+      this._releaseSlot(this.standbySlot);
+      this.activeSlot = null;
+      this.standbySlot = null;
+      this.activeFrameIdx = -1;
+      this._rebuildGops();
+      this._setBuffering(true);
+    }
+  }
+
+  _beginQualitySwitch(nextInitId) {
+    this.qualitySwitching = true;
+    this.switchTargetInitId = nextInitId;
+    this.generation += 1;
+    this._notifyFrameWaiters();
+    this._releaseSlot(this.activeSlot);
+    this._releaseSlot(this.standbySlot);
+    this.activeSlot = null;
+    this.standbySlot = null;
+    this.activeFrameIdx = -1;
+    this.activeDecoding = false;
+    this.standbyDecoding = false;
+    // Close old decoder without awaiting flush(), which can deadlock after an aborted switch.
+    if (this.videoDecoder && this.videoDecoder.state !== 'closed') {
+      try {
+        this.videoDecoder.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.videoDecoder = null;
+    this.activeDecoderInitId = null;
+    this.activeDecoderConfig = null;
+    this._flushAudioWorklet(this.playheadSec * 1e6);
+    this._setBuffering(true);
+    this.postMain({
+      type: 'quality-switch-start',
+      initId: nextInitId,
+      ptsSec: this.playheadSec,
+    });
+  }
+
+  handlePauseForSwitch() {
+    this.qualitySwitching = true;
+    this._setBuffering(true);
+    this.basePtsSec = this.playheadSec;
+    this.baseWallMs = performance.now();
+    this._flushAudioWorklet(this.playheadSec * 1e6);
+  }
+
+  handleResumeAfterSwitch() {
+    this.qualitySwitching = false;
+    this.switchTargetInitId = null;
+    this.basePtsSec = this.playheadSec;
+    this.baseWallMs = performance.now();
+    if (this.initialized && !this.activeSlot && !this.activeDecoding && this.gops.length > 0) {
+      this._startFromPlayhead(this.playheadSec, { fromQualitySwitch: true });
+    } else if (this.activeSlot) {
+      this._setBuffering(false);
     }
   }
 
@@ -259,6 +404,10 @@ export class ReverseWorkerEngine {
     if (!initEntry) {
       return;
     }
+    const hasSeparateAudio =
+      seg.kind === 'video' &&
+      this.sourceId &&
+      this.store.getSegmentsForTrack(this.sourceId, 'audio').length > 0;
     const res = await this.demuxer.demuxSegment({
       initId: seg.initId,
       segSeq: seg.segSeq,
@@ -268,6 +417,7 @@ export class ReverseWorkerEngine {
       bytes: seg.bytes,
       timestampOffset: seg.timestampOffset,
       mode: seg.mode,
+      includeEmbeddedAudio: seg.kind === 'video' && !hasSeparateAudio,
     });
     if (!res.ok) {
       if (seg.kind === 'video' && res.reason === FALLBACK_REASONS.DRM) {
@@ -279,12 +429,44 @@ export class ReverseWorkerEngine {
     this.store.setSegmentRange(seg.segSeq, res.startSec, res.endSec);
     if (seg.kind === 'video') {
       this.videoChunksBySeg.set(seg.segSeq, res.chunks);
+      if (res.embeddedAudioChunks?.length) {
+        const separateAudioNow =
+          this.sourceId && this.store.getSegmentsForTrack(this.sourceId, 'audio').length > 0;
+        if (!separateAudioNow) {
+          this.audioChunksBySeg.set(seg.segSeq, res.embeddedAudioChunks);
+          this.audioTrackCaptured = true;
+          if (res.audioConfig?.codec) {
+            this.audioCodec = res.audioConfig.codec;
+          }
+        }
+      }
       this._rebuildGops();
-      if (this.initialized && !this.activeSlot && !this.activeDecoding) {
-        this._startFromPlayhead(this.playheadSec);
+      if (this.initialized) {
+        if (this.qualitySwitching) {
+          const matchesTarget =
+            !this.switchTargetInitId || this.gops.some((g) => g.initId === this.switchTargetInitId);
+          if (matchesTarget && !this.activeDecoding && this.gops.length > 0) {
+            this._startFromPlayhead(this.playheadSec, { fromQualitySwitch: true });
+          }
+        } else if (!this.activeSlot && !this.activeDecoding) {
+          this._startFromPlayhead(this.playheadSec);
+        } else if (this.activeSlot && !this.standbySlot && !this.standbyDecoding) {
+          // Wake stalled ping-pong prefetch as soon as earlier network segments arrive!
+          const curIdx = this.gops.findIndex((g) => g.gopId === this.activeSlot.gopId);
+          if (curIdx > 0) {
+            this._prefetchPreviousGop(curIdx - 1, this.generation);
+          }
+        }
       }
     } else if (seg.kind === 'audio') {
       this.audioChunksBySeg.set(seg.segSeq, res.chunks);
+      this.audioTrackCaptured = true;
+      if (res.audioConfig?.codec) {
+        this.audioCodec = res.audioConfig.codec;
+      }
+      if (this.initialized && this._audioActive() && !this.audioDecoding) {
+        this._pumpAudioBatch().catch(() => {});
+      }
     }
 
     this.store.evictToBudget(this.playheadSec);
@@ -375,7 +557,7 @@ export class ReverseWorkerEngine {
     await this._startFromPlayhead(this.playheadSec);
   }
 
-  async _startFromPlayhead(targetSec) {
+  async _startFromPlayhead(targetSec, { fromQualitySwitch = false } = {}) {
     if (this.destroyed || this.fallbackEmitted || this.gops.length === 0) {
       return;
     }
@@ -408,6 +590,9 @@ export class ReverseWorkerEngine {
     }
 
     this.activeSlot = slot;
+    this.qualitySwitching = false;
+    this.switchTargetInitId = null;
+    this._setBuffering(false);
     // Choose highest frame with timestampUs <= targetUs
     let idx = slot.frames.length - 1;
     while (idx > 0 && slot.frames[idx].timestampUs > targetUs + 5000) {
@@ -426,7 +611,7 @@ export class ReverseWorkerEngine {
     this._recordPresentation();
 
     this.postMain({
-      type: 'ready',
+      type: fromQualitySwitch ? 'quality-switch-ready' : 'ready',
       ptsSec: this.playheadSec,
       codec: this.currentCodec,
       width: firstFrame.width,
@@ -482,6 +667,11 @@ export class ReverseWorkerEngine {
         return;
       }
       this.standbySlot = slot;
+      if (this.buffering && !this.qualitySwitching && slot?.frames?.length > 0) {
+        this._setBuffering(false);
+        this.basePtsSec = this.playheadSec;
+        this.baseWallMs = performance.now();
+      }
     } finally {
       this.standbyDecoding = false;
     }
@@ -539,12 +729,18 @@ export class ReverseWorkerEngine {
     }
 
     if (this.videoDecoder && this.videoDecoder.state !== 'closed') {
-      try {
-        await this.videoDecoder.flush();
-      } catch {
-        // ignore abort during reconfigure
+      if (!this.qualitySwitching) {
+        try {
+          await this.videoDecoder.flush();
+        } catch {
+          // ignore abort during reconfigure
+        }
       }
-      this.videoDecoder.close();
+      try {
+        this.videoDecoder.close();
+      } catch {
+        // ignore already closed
+      }
     }
 
     this.activeDecoderInitId = initId;
@@ -937,6 +1133,7 @@ export class ReverseWorkerEngine {
       !this.initialized ||
       this.paused ||
       this.hidden ||
+      this.qualitySwitching ||
       this.destroyed ||
       this.fallbackEmitted ||
       !this.activeSlot
@@ -1021,17 +1218,27 @@ export class ReverseWorkerEngine {
         const cov = this.sourceId
           ? this.store.getCoverage(this.sourceId, 'video')
           : { earliest: Infinity };
-        if (curIdx <= 0 && (this.videoEos || cov.earliest <= 0.15)) {
+        if (
+          curIdx <= 0 &&
+          this.demuxPendingCount === 0 &&
+          !this.standbyDecoding &&
+          (this.videoEos || cov.earliest <= 0.15)
+        ) {
           this.playheadSec = 0;
           this.paused = true;
+          this._setBuffering(false);
           this._setAudioWorkletRate(0);
           this.postMain({ type: 'reach-start', ptsSec: 0 });
           this._emitTelemetry(nowMs, true);
           return;
         }
         this.stalls += 1;
+        this._setBuffering(true);
         this.basePtsSec = this.playheadSec;
         this.baseWallMs = nowMs;
+        if (curIdx > 0 && !this.standbyDecoding) {
+          this._prefetchPreviousGop(curIdx - 1, this.generation);
+        }
         this._maybeRequestHistory();
         this._emitTelemetry(nowMs, false);
         return;
@@ -1039,6 +1246,9 @@ export class ReverseWorkerEngine {
     }
 
     if (advanced) {
+      if (this.buffering) {
+        this._setBuffering(false);
+      }
       const frame = this.activeSlot.frames[this.activeFrameIdx];
       this.playheadSec = frame.timestampUs / 1e6;
       this._presentFrame(frame);
@@ -1111,7 +1321,17 @@ export class ReverseWorkerEngine {
     ) {
       return;
     }
-    const audioSegs = this.store.getSegmentsForTrack(this.sourceId, 'audio');
+    if (
+      this.useMainAudio &&
+      this.audioNextTargetUs < (this.playheadSec - REVERSE_DEFAULTS.audioBlockAheadSec) * 1e6
+    ) {
+      return;
+    }
+    const separateAudioSegs = this.store.getSegmentsForTrack(this.sourceId, 'audio');
+    const audioSegs =
+      separateAudioSegs.length > 0
+        ? separateAudioSegs
+        : this.store.getSegmentsForTrack(this.sourceId, 'video');
     const allChunks = [];
     for (const seg of audioSegs) {
       const list = this.audioChunksBySeg.get(seg.segSeq);
@@ -1124,11 +1344,22 @@ export class ReverseWorkerEngine {
     if (allChunks.length === 0) {
       return;
     }
+    // Sort ascending by timestampUs and deduplicate overlapping re-fetches.
+    allChunks.sort((a, b) => a.timestampUs - b.timestampUs);
+    const deduped = [];
+    for (let i = 0; i < allChunks.length; i++) {
+      if (
+        deduped.length === 0 ||
+        allChunks[i].timestampUs !== deduped[deduped.length - 1].timestampUs
+      ) {
+        deduped.push(allChunks[i]);
+      }
+    }
 
     // Find batch ending at or before audioNextTargetUs
     let endIdx = -1;
-    for (let i = allChunks.length - 1; i >= 0; i--) {
-      if (allChunks[i].timestampUs < this.audioNextTargetUs) {
+    for (let i = deduped.length - 1; i >= 0; i--) {
+      if (deduped[i].timestampUs < this.audioNextTargetUs) {
         endIdx = i;
         break;
       }
@@ -1141,10 +1372,32 @@ export class ReverseWorkerEngine {
     const prerollCount = REVERSE_DEFAULTS.audioPrerollFrames;
     const batchStart = Math.max(0, endIdx - batchSize + 1);
     const prerollStart = Math.max(0, batchStart - prerollCount);
-    const batchInitId = allChunks[endIdx].initId;
+    const batchInitId = deduped[endIdx].initId;
     const initEntry = this.demuxer.initCache.get(batchInitId);
     const cfg = initEntry?.audioConfig;
     if (!cfg) {
+      return;
+    }
+    this.audioTrackCaptured = true;
+    this.audioCodec = cfg.codec || this.audioCodec;
+
+    if (
+      !this.audioInitSupported.has(batchInitId) &&
+      typeof this.AudioDecoderCtor.isConfigSupported === 'function'
+    ) {
+      try {
+        const sup = await this.AudioDecoderCtor.isConfigSupported(cfg);
+        this.audioInitSupported.set(batchInitId, Boolean(sup?.supported));
+        if (!sup?.supported) {
+          this.audioError = `unsupported-audio-codec:${cfg.codec}`;
+          return;
+        }
+      } catch {
+        this.audioInitSupported.set(batchInitId, false);
+        this.audioError = `audio-config-check-failed:${cfg.codec}`;
+        return;
+      }
+    } else if (this.audioInitSupported.get(batchInitId) === false) {
       return;
     }
 
@@ -1166,24 +1419,16 @@ export class ReverseWorkerEngine {
 
         const dec = new this.AudioDecoderCtor({
           output: (audioData) => this._onAudioDecoded(audioData, myEpoch),
-          error: () => {
-            // Audio error degrades gracefully to silent video-only reverse.
-            this.audioEnabled = false;
+          error: (err) => {
+            this.audioError = String(err?.message || err || 'audio-decoder-error');
+            this.audioDecoder = null;
           },
         });
         dec.configure(cfg);
         this.audioDecoder = dec;
       }
 
-      if (!this.audioPort) {
-        this.postControl({
-          type: 'audio-init',
-          sampleRate: cfg.sampleRate,
-          numberOfChannels: cfg.numberOfChannels,
-        });
-      }
-
-      const feedSlice = allChunks.slice(prerollStart, endIdx + 1);
+      const feedSlice = deduped.slice(prerollStart, endIdx + 1);
       const batchDecoded = [];
       this._currentAudioBatch = batchDecoded;
 
@@ -1209,30 +1454,78 @@ export class ReverseWorkerEngine {
       }
       await this.audioDecoder.flush();
 
-      if (myEpoch === this.audioEpoch && this.audioPort && batchDecoded.length > 0) {
-        // Push reversed chunks in reverse chronological order
-        for (let i = batchDecoded.length - 1; i >= 0; i--) {
-          const item = batchDecoded[i];
-          this.audioPort.postMessage(
+      if (myEpoch === this.audioEpoch && batchDecoded.length > 0) {
+        if (this.audioPort) {
+          // Legacy AudioWorklet port path
+          for (let i = batchDecoded.length - 1; i >= 0; i--) {
+            const item = batchDecoded[i];
+            this.audioPort.postMessage(
+              {
+                type: 'push',
+                epoch: this.audioEpoch,
+                sequence: this.audioSeq++,
+                headMediaTimeUs: item.origTsUs + item.origDurUs,
+                direction: -1,
+                sampleRate: item.sampleRate,
+                numberOfChannels: item.numberOfChannels,
+                numberOfFrames: item.numberOfFrames,
+                samples: item.samples,
+              },
+              [item.samples.buffer]
+            );
+          }
+        } else {
+          // Top-level AudioContext path: stitch reversed frames [newest..oldest]
+          // into one contiguous planar PCM block (~200-400 ms) and transfer zero-copy.
+          const first = batchDecoded[batchDecoded.length - 1];
+          const last = batchDecoded[0];
+          const sampleRate = first.sampleRate;
+          const numberOfChannels = first.numberOfChannels;
+          let totalFrames = 0;
+          for (let i = 0; i < batchDecoded.length; i++) {
+            totalFrames += batchDecoded[i].numberOfFrames;
+          }
+          const channels = [];
+          const transfers = [];
+          for (let ch = 0; ch < numberOfChannels; ch++) {
+            const out = new Float32Array(totalFrames);
+            let offset = 0;
+            for (let i = batchDecoded.length - 1; i >= 0; i--) {
+              const item = batchDecoded[i];
+              const chIdx = Math.min(ch, item.numberOfChannels - 1);
+              const srcPlane = item.samples.subarray(
+                chIdx * item.numberOfFrames,
+                (chIdx + 1) * item.numberOfFrames
+              );
+              out.set(srcPlane, offset);
+              offset += item.numberOfFrames;
+            }
+            channels.push(out);
+            transfers.push(out.buffer);
+          }
+          this.decodedAudioBlocks += 1;
+          this.postMain(
             {
-              type: 'push',
+              type: 'audio-block',
               epoch: this.audioEpoch,
-              sequence: this.audioSeq++,
-              headMediaTimeUs: item.origTsUs + item.origDurUs,
-              direction: -1,
-              sampleRate: item.sampleRate,
-              numberOfChannels: item.numberOfChannels,
-              numberOfFrames: item.numberOfFrames,
-              samples: item.samples,
+              seq: this.audioSeq++,
+              startMediaTimeUs: last.origTsUs,
+              endMediaTimeUs: first.origTsUs + first.origDurUs,
+              durationSec: totalFrames / sampleRate,
+              sampleRate,
+              numberOfChannels,
+              numberOfFrames: totalFrames,
+              channels,
             },
-            [item.samples.buffer]
+            transfers
           );
         }
-        this.audioNextTargetUs = allChunks[batchStart].timestampUs;
+        this.audioNextTargetUs = deduped[batchStart].timestampUs;
       }
-    } catch {
-      // Audio decode failure degrades cleanly to video-only reverse
+    } catch (err) {
+      this.audioError = String(err?.message || err || 'audio-pump-failed');
     } finally {
+      this.audioMetaQueue.length = 0;
       this._currentAudioBatch = null;
       this.audioDecoding = false;
     }
@@ -1250,10 +1543,23 @@ export class ReverseWorkerEngine {
       }
       const { numberOfChannels, numberOfFrames, sampleRate } = audioData;
       const samples = new Float32Array(numberOfChannels * numberOfFrames);
-      for (let ch = 0; ch < numberOfChannels; ch++) {
-        const plane = samples.subarray(ch * numberOfFrames, (ch + 1) * numberOfFrames);
-        audioData.copyTo(plane, { format: 'f32-planar', planeIndex: ch });
-        plane.reverse();
+      try {
+        for (let ch = 0; ch < numberOfChannels; ch++) {
+          const plane = samples.subarray(ch * numberOfFrames, (ch + 1) * numberOfFrames);
+          audioData.copyTo(plane, { format: 'f32-planar', planeIndex: ch });
+          plane.reverse();
+        }
+      } catch {
+        // Fallback for decoders that reject plane conversion to f32-planar
+        const interleaved = new Float32Array(numberOfChannels * numberOfFrames);
+        audioData.copyTo(interleaved, { format: 'f32' });
+        for (let ch = 0; ch < numberOfChannels; ch++) {
+          const plane = samples.subarray(ch * numberOfFrames, (ch + 1) * numberOfFrames);
+          for (let i = 0; i < numberOfFrames; i++) {
+            plane[i] = interleaved[i * numberOfChannels + ch];
+          }
+          plane.reverse();
+        }
       }
       this._currentAudioBatch.push({
         origTsUs: meta.origTsUs,
@@ -1394,7 +1700,14 @@ export class ReverseWorkerEngine {
       leakedVideoFrames: this.openVideoFrames,
       drops: this.drops,
       stalls: this.stalls,
+      buffering: this.buffering,
+      qualitySwitching: this.qualitySwitching,
       codec: this.currentCodec,
+      videoCodec: this.currentCodec,
+      audioTrackCaptured: this.audioTrackCaptured,
+      audioCodec: this.audioCodec,
+      audioError: this.audioError,
+      decodedAudioBlocks: this.decodedAudioBlocks,
       gopCount: this.gops.length,
     };
   }
@@ -1528,6 +1841,21 @@ if (
           break;
         case 'append':
           engine.handleAppend(d);
+          break;
+        case 'sb-abort':
+          engine.handleSbAbort(d);
+          break;
+        case 'sb-remove':
+          engine.handleSbRemove(d);
+          break;
+        case 'track-removed':
+          engine.handleTrackRemoved(d);
+          break;
+        case 'pause-for-switch':
+          engine.handlePauseForSwitch();
+          break;
+        case 'resume-after-switch':
+          engine.handleResumeAfterSwitch();
           break;
         case 'eos':
           engine.handleEos(d);

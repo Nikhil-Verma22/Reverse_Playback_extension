@@ -75,6 +75,33 @@ function splitWebmInitAndClusters(filePath) {
   return { init: buf.subarray(0, cIdx), media: buf.subarray(cIdx) };
 }
 
+function splitMp4Fragments(mediaBuf) {
+  const frags = [];
+  let off = 0;
+  let curStart = -1;
+  while (off + 8 <= mediaBuf.length) {
+    let sz = mediaBuf.readUInt32BE(off);
+    const typ = mediaBuf.toString('ascii', off + 4, off + 8);
+    if (sz === 1) {
+      sz = Number(mediaBuf.readBigUInt64BE(off + 8));
+    }
+    if (sz <= 0 || off + sz > mediaBuf.length) {
+      break;
+    }
+    if (typ === 'moof') {
+      if (curStart >= 0) {
+        frags.push(mediaBuf.subarray(curStart, off));
+      }
+      curStart = off;
+    }
+    off += sz;
+  }
+  if (curStart >= 0) {
+    frags.push(mediaBuf.subarray(curStart, off));
+  }
+  return frags;
+}
+
 function generateMedia(tmpDir) {
   console.log(`Generating synthetic benchmark streams in ${tmpDir}...`);
 
@@ -288,14 +315,56 @@ function generateMedia(tmpDir) {
     prog,
   ]);
 
+  // Separate Opus WebM audio (like YouTube itag 251) and AAC fMP4 audio (like itag 140)
+  const opusAudio = path.join(tmpDir, 'opus-audio.webm');
+  ffmpeg([
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:sample_rate=48000:duration=2',
+    '-af',
+    'volume=0.8',
+    '-c:a',
+    'libopus',
+    '-b:a',
+    '96k',
+    '-live',
+    '1',
+    '-cluster_time_limit',
+    '1000',
+    opusAudio,
+  ]);
+  const aacAudio = path.join(tmpDir, 'aac-audio.m4a');
+  ffmpeg([
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=520:sample_rate=44100:duration=2',
+    '-af',
+    'volume=0.8',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '96k',
+    '-movflags',
+    'empty_moov+default_base_moof+frag_keyframe',
+    aacAudio,
+  ]);
+
+  const enduranceSplit = splitMp4InitAndMedia(endurance);
+  const enduranceFrags = splitMp4Fragments(enduranceSplit.media);
   const files = {
     h264_1080p60: splitMp4InitAndMedia(h264_1080p60_bf),
     vp9_1080p60: splitWebmInitAndClusters(vp9_1080p60),
     h264_4k30: splitMp4InitAndMedia(h264_4k30),
     vp9_4k30: splitWebmInitAndClusters(vp9_4k30),
-    endurance: splitMp4InitAndMedia(endurance),
+    endurance: enduranceSplit,
+    starveEarly: Buffer.concat(enduranceFrags.slice(0, 2)), // [0..4s]
+    starveLate: Buffer.concat(enduranceFrags.slice(2, 4)), // [4..8s]
     abrA: splitMp4InitAndMedia(abrA),
     abrB: splitMp4InitAndMedia(abrB),
+    opusAudio: splitWebmInitAndClusters(opusAudio),
+    aacAudio: splitMp4InitAndMedia(aacAudio),
     progressive: fs.readFileSync(prog),
   };
   return files;
@@ -395,12 +464,163 @@ function startServer(files) {
     ['/media/vp9_4k30.webm', ['video/webm', files.vp9_4k30.media]],
     ['/media/endurance.init', ['video/mp4', files.endurance.init]],
     ['/media/endurance.m4s', ['video/mp4', files.endurance.media]],
+    ['/media/starve_early.m4s', ['video/mp4', files.starveEarly]],
+    ['/media/starve_late.m4s', ['video/mp4', files.starveLate]],
     ['/media/abrA.init', ['video/mp4', files.abrA.init]],
     ['/media/abrA.m4s', ['video/mp4', files.abrA.media]],
     ['/media/abrB.init', ['video/mp4', files.abrB.init]],
     ['/media/abrB.m4s', ['video/mp4', files.abrB.media]],
+    ['/media/opus.init', ['audio/webm', files.opusAudio.init]],
+    ['/media/opus.webm', ['audio/webm', files.opusAudio.media]],
+    ['/media/aac.init', ['audio/mp4', files.aacAudio.init]],
+    ['/media/aac.m4s', ['audio/mp4', files.aacAudio.media]],
     ['/media/progressive.mp4', ['video/mp4', files.progressive]],
   ]);
+
+  const ytMockPage = `<!doctype html>
+<html><head><meta charset="utf-8">
+<style>body{margin:0;background:#111}.html5-video-player{position:relative;width:1280px;height:720px}.html5-video-container{width:100%;height:100%}video{width:100%;height:100%;display:block}</style>
+</head><body>
+<div id="movie_player" class="html5-video-player paused-mode">
+  <div class="html5-video-container"><video id="v" muted playsinline></video></div>
+  <div class="ytp-pause-overlay" style="display:block"></div>
+  <div class="ytp-progress-bar" style="position:relative;width:400px;height:8px">
+    <div class="ytp-play-progress"></div>
+    <div class="ytp-scrubber-container"></div>
+  </div>
+  <button class="ytp-play-button" aria-label="Play (k)" title="Play (k)"><svg viewBox="0 0 36 36"><path d="M 12,26 18.5,22 18.5,14 12,10 z"></path></svg></button>
+  <span class="ytp-time-current">0:05</span>
+</div>
+<script>
+window.__benchReady = (async () => {
+  const v = document.getElementById('v');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  await new Promise((res) => ms.addEventListener('sourceopen', res, { once: true }));
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.4d402a, mp4a.40.2"');
+  const append = (buf) => new Promise((res, rej) => {
+    sb.addEventListener('updateend', res, { once: true });
+    sb.addEventListener('error', rej, { once: true });
+    sb.appendBuffer(buf);
+  });
+  await append(await (await fetch('/media/h264_1080p60.init')).arrayBuffer());
+  await append(await (await fetch('/media/h264_1080p60.m4s')).arrayBuffer());
+  ms.endOfStream();
+  await new Promise((res) => v.readyState >= 2 ? res() : v.addEventListener('loadeddata', res, { once: true }));
+  v.currentTime = 5.5;
+  await new Promise((res) => v.addEventListener('seeked', res, { once: true }));
+})();
+</script></body></html>`;
+
+  const qualitySwitchPage = `<!doctype html>
+<html><head><meta charset="utf-8">
+<style>body{margin:0;background:#111}.player{position:relative;width:1280px;height:720px}video{width:100%;height:100%;display:block}</style>
+</head><body>
+<div class="player"><video id="v" muted playsinline></video></div>
+<script>
+window.__appendBuf = (sb, buf) => new Promise((res, rej) => {
+  sb.addEventListener('updateend', res, { once: true });
+  sb.addEventListener('error', rej, { once: true });
+  sb.appendBuffer(buf);
+});
+window.__benchReady = (async () => {
+  const v = document.getElementById('v');
+  const ms = new MediaSource();
+  window.__ms = ms;
+  v.src = URL.createObjectURL(ms);
+  await new Promise((res) => ms.addEventListener('sourceopen', res, { once: true }));
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42c01f"');
+  window.__sb = sb;
+  const init2 = await (await fetch('/media/abrB.init')).arrayBuffer();
+  const media2 = await (await fetch('/media/abrB.m4s')).arrayBuffer();
+  await window.__appendBuf(sb, init2);
+  await window.__appendBuf(sb, media2);
+  await new Promise((res) => v.readyState >= 2 ? res() : v.addEventListener('loadeddata', res, { once: true }));
+  v.currentTime = 2.5;
+  await new Promise((res) => v.addEventListener('seeked', res, { once: true }));
+  await v.play().catch(() => {});
+})();
+window.__doQualitySwitch = async () => {
+  const sb = window.__sb;
+  if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
+  sb.abort();
+  await new Promise((r) => { sb.addEventListener('updateend', r, { once: true }); sb.remove(0, 10); });
+  const init1 = await (await fetch('/media/abrA.init')).arrayBuffer();
+  const media1 = await (await fetch('/media/abrA.m4s')).arrayBuffer();
+  await window.__appendBuf(sb, init1);
+  await window.__appendBuf(sb, media1);
+  if (window.__ms.readyState === 'open') window.__ms.endOfStream();
+};
+</script></body></html>`;
+
+  const starvationPage = `<!doctype html>
+<html><head><meta charset="utf-8">
+<style>body{margin:0;background:#111}.player{position:relative;width:1280px;height:720px}video{width:100%;height:100%;display:block}</style>
+</head><body>
+<div class="player"><video id="v" muted playsinline></video></div>
+<script>
+window.__appendBuf = (sb, buf) => new Promise((res, rej) => {
+  sb.addEventListener('updateend', res, { once: true });
+  sb.addEventListener('error', rej, { once: true });
+  sb.appendBuffer(buf);
+});
+window.__benchReady = (async () => {
+  const v = document.getElementById('v');
+  const ms = new MediaSource();
+  window.__ms = ms;
+  v.src = URL.createObjectURL(ms);
+  await new Promise((res) => ms.addEventListener('sourceopen', res, { once: true }));
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42c01f"');
+  window.__sb = sb;
+  await window.__appendBuf(sb, await (await fetch('/media/endurance.init')).arrayBuffer());
+  await window.__appendBuf(sb, await (await fetch('/media/starve_late.m4s')).arrayBuffer());
+  await new Promise((res) => v.readyState >= 1 ? res() : v.addEventListener('loadedmetadata', res, { once: true }));
+  v.currentTime = 4.9;
+  await new Promise((res) => v.addEventListener('seeked', res, { once: true }));
+})();
+window.__supplyEarlier = async () => {
+  const sb = window.__sb;
+  if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
+  await window.__appendBuf(sb, await (await fetch('/media/starve_early.m4s')).arrayBuffer());
+  if (window.__ms.readyState === 'open') window.__ms.endOfStream();
+};
+</script></body></html>`;
+
+  const makeSplitAvPage = ({
+    videoMime,
+    videoInit,
+    videoMedia,
+    audioMime,
+    audioInit,
+    audioMedia,
+  }) => `<!doctype html>
+<html><head><meta charset="utf-8">
+<style>body{margin:0;background:#111}.player{position:relative;width:1280px;height:720px}video{width:100%;height:100%;display:block}</style>
+</head><body>
+<div class="player"><video id="v" playsinline></video></div>
+<script>
+window.__benchReady = (async () => {
+  const v = document.getElementById('v');
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  await new Promise((res) => ms.addEventListener('sourceopen', res, { once: true }));
+  const vSb = ms.addSourceBuffer(${JSON.stringify(videoMime)});
+  const aSb = ms.addSourceBuffer(${JSON.stringify(audioMime)});
+  const append = (sb, buf) => new Promise((res, rej) => {
+    sb.addEventListener('updateend', res, { once: true });
+    sb.addEventListener('error', rej, { once: true });
+    sb.appendBuffer(buf);
+  });
+  await append(vSb, await (await fetch(${JSON.stringify(videoInit)})).arrayBuffer());
+  await append(vSb, await (await fetch(${JSON.stringify(videoMedia)})).arrayBuffer());
+  await append(aSb, await (await fetch(${JSON.stringify(audioInit)})).arrayBuffer());
+  await append(aSb, await (await fetch(${JSON.stringify(audioMedia)})).arrayBuffer());
+  if (ms.readyState === 'open') ms.endOfStream();
+  await new Promise((res) => v.readyState >= 2 ? res() : v.addEventListener('loadeddata', res, { once: true }));
+  v.currentTime = 1.8;
+  await new Promise((res) => v.addEventListener('seeked', res, { once: true }));
+})();
+</script></body></html>`;
 
   const pages = {
     '/1080p60-h264': makeMsePage({
@@ -446,6 +666,25 @@ function startServer(files) {
       initUrl: '/media/h264_1080p60.init',
       mediaUrl: '/media/h264_1080p60.m4s',
       simulateDrm: true,
+    }),
+    '/yt-ui': ytMockPage,
+    '/quality-switch': qualitySwitchPage,
+    '/starvation': starvationPage,
+    '/yt-audio-aac': makeSplitAvPage({
+      videoMime: 'video/mp4; codecs="avc1.42c01f"',
+      videoInit: '/media/abrA.init',
+      videoMedia: '/media/abrA.m4s',
+      audioMime: 'audio/mp4; codecs="mp4a.40.2"',
+      audioInit: '/media/aac.init',
+      audioMedia: '/media/aac.m4s',
+    }),
+    '/yt-audio-opus': makeSplitAvPage({
+      videoMime: 'video/webm; codecs="vp9"',
+      videoInit: '/media/vp9_1080p60.init',
+      videoMedia: '/media/vp9_1080p60.webm',
+      audioMime: 'audio/webm; codecs="opus"',
+      audioInit: '/media/opus.init',
+      audioMedia: '/media/opus.webm',
     }),
     '/progressive': makeProgPage(),
   };
@@ -646,6 +885,11 @@ async function measureStream(page, url, label, expectedTier, minFps, runMs = 350
       ptsStart: Number(ptsSamples[0].toFixed(2)),
       ptsEnd: Number(ptsSamples[ptsSamples.length - 1].toFixed(2)),
       heapDeltaMiB: Number(((endSnap.heap - startSnap.heap) / 1048576).toFixed(1)),
+      audioContextState: endSnap.stats.audioContextState,
+      audioTrackCaptured: endSnap.stats.audioTrackCaptured,
+      audioCodec: endSnap.stats.audioCodec,
+      decodedAudioBlocks: endSnap.stats.decodedAudioBlocks,
+      playedAudioBlocks: endSnap.stats.playedAudioBlocks,
       consoleErrors: errors,
     };
 
@@ -748,6 +992,319 @@ async function run() {
       (tab) => measureStream(tab, `${baseUrl}/progressive`, 'Progressive MP4 Fallback', 2, 0, 1500),
       'Progressive MP4 Fallback'
     );
+
+    // Regression Gate A (Bug 1): Quality switch mid-reverse + clean exit to +1.00
+    await runSafe(async (tab) => {
+      const errs = [];
+      tab.on('console', (m) => {
+        if (m.type() === 'error') {
+          errs.push(m.text());
+        }
+      });
+      await tab.goto(`${baseUrl}/quality-switch`, { waitUntil: 'domcontentloaded' });
+      await tab.evaluate(() => window.__benchReady);
+      await waitForVscController(tab);
+      await setReverseSpeed(tab, -1.0);
+      await tab.waitForFunction(
+        () => document.getElementById('v')?.vsc?.reverseController?.getMode?.() === 'tier1-playing',
+        { timeout: 10000 }
+      );
+      await tab.evaluate(() => window.__doQualitySwitch());
+      await sleep(800);
+      const mid = await tab.evaluate(() =>
+        document.getElementById('v').vsc.reverseController.getTelemetry()
+      );
+      await setReverseSpeed(tab, 1.0);
+      await sleep(600);
+      const after = await tab.evaluate(() => {
+        const v = document.getElementById('v');
+        return {
+          paused: v.paused,
+          rs: v.readyState,
+          reverseActive: v.vsc?.reverseActive,
+        };
+      });
+      const pass =
+        mid.activeTier === 1 &&
+        !after.reverseActive &&
+        after.rs >= 3 &&
+        !after.paused &&
+        errs.length === 0;
+      console.log(
+        `${pass ? '✅' : '❌'} [Bug 1 Quality Switch + Exit] tier=${mid.activeTier} afterPaused=${after.paused} afterRS=${after.rs} afterReverse=${after.reverseActive} errs=${errs.length}`
+      );
+      return { label: 'Bug 1 Quality Switch + Exit', pass, midTier: mid.activeTier, after, errs };
+    }, 'Bug 1 Quality Switch + Exit');
+
+    // Regression Gate B (Bug 2): Network starvation stall -> auto-recovery on delayed segments
+    await runSafe(async (tab) => {
+      const errs = [];
+      tab.on('console', (m) => {
+        if (m.type() === 'error') {
+          errs.push(m.text());
+        }
+      });
+      await tab.goto(`${baseUrl}/starvation`, { waitUntil: 'domcontentloaded' });
+      await tab.evaluate(() => window.__benchReady);
+      await waitForVscController(tab);
+      await setReverseSpeed(tab, -1.0);
+      await tab.waitForFunction(
+        () => {
+          const t = document.getElementById('v')?.vsc?.reverseController?.getTelemetry?.();
+          return t && t.ptsSec <= 4.15;
+        },
+        { timeout: 10000 }
+      );
+      await sleep(500);
+      const starved = await tab.evaluate(() =>
+        document.getElementById('v').vsc.reverseController.getTelemetry()
+      );
+      await tab.evaluate(() => window.__supplyEarlier());
+      await sleep(2200);
+      const recovered = await tab.evaluate(() =>
+        document.getElementById('v').vsc.reverseController.getTelemetry()
+      );
+      await setReverseSpeed(tab, 1.0);
+      const pass =
+        starved.activeTier === 1 &&
+        recovered.activeTier === 1 &&
+        recovered.ptsSec < starved.ptsSec - 0.5 &&
+        !recovered.buffering &&
+        errs.length === 0;
+      console.log(
+        `${pass ? '✅' : '❌'} [Bug 2 Starvation Recovery] starvedPts=${starved.ptsSec.toFixed(2)}(buf=${starved.buffering}) recoveredPts=${recovered.ptsSec.toFixed(2)}(buf=${recovered.buffering}) tier=${recovered.activeTier} errs=${errs.length}`
+      );
+      return {
+        label: 'Bug 2 Starvation Recovery',
+        pass,
+        starvedPts: starved.ptsSec,
+        recoveredPts: recovered.ptsSec,
+        errs,
+      };
+    }, 'Bug 2 Starvation Recovery');
+
+    // Regression Gate C (Bug 3): Real fMP4 AAC & WebM Opus reverse AudioDecoder PCM check
+    await runSafe(async (tab) => {
+      const { Demuxer } = await import('../../src/reverse/demuxer.js');
+      const dAac = new Demuxer();
+      const rAac = await dAac.demuxSegment({
+        initId: 'aac-e2e',
+        segSeq: 1,
+        kind: 'audio',
+        format: 'mp4',
+        initBytes: new Uint8Array(files.aacAudio.init),
+        bytes: new Uint8Array(files.aacAudio.media),
+      });
+      dAac.disposeAll();
+      const dOpus = new Demuxer();
+      const rOpus = await dOpus.demuxSegment({
+        initId: 'opus-e2e',
+        segSeq: 1,
+        kind: 'audio',
+        format: 'webm',
+        initBytes: new Uint8Array(files.opusAudio.init),
+        bytes: new Uint8Array(files.opusAudio.media),
+      });
+      dOpus.disposeAll();
+
+      const serialize = (r) => ({
+        cfg: {
+          ...r.audioConfig,
+          description: r.audioConfig?.description
+            ? Array.from(new Uint8Array(r.audioConfig.description))
+            : undefined,
+        },
+        chunks: r.chunks.slice(0, 16).map((c) => ({
+          ts: c.timestampUs,
+          dur: c.durationUs,
+          data: Array.from(c.data),
+        })),
+      });
+
+      await tab.goto(`${baseUrl}/progressive`, { waitUntil: 'domcontentloaded' });
+      const audioCheck = await tab.evaluate(
+        async (aacIn, opusIn) => {
+          const testCodec = async (label, inp) => {
+            const cfg = {
+              ...inp.cfg,
+              description: inp.cfg.description ? new Uint8Array(inp.cfg.description) : undefined,
+            };
+            const sup = await AudioDecoder.isConfigSupported(cfg);
+            if (!sup.supported) {
+              return { label, supported: false };
+            }
+            const decoded = [];
+            const dec = new AudioDecoder({
+              output: (ad) => {
+                const ch = new Float32Array(ad.numberOfFrames);
+                try {
+                  ad.copyTo(ch, { format: 'f32-planar', planeIndex: 0 });
+                } catch {
+                  const inter = new Float32Array(ad.numberOfFrames * ad.numberOfChannels);
+                  ad.copyTo(inter, { format: 'f32' });
+                  for (let i = 0; i < ad.numberOfFrames; i++) {
+                    ch[i] = inter[i * ad.numberOfChannels];
+                  }
+                }
+                ch.reverse();
+                decoded.push(ch);
+                ad.close();
+              },
+              error: () => {},
+            });
+            dec.configure(cfg);
+            let synth = 0;
+            for (const c of inp.chunks) {
+              dec.decode(
+                new EncodedAudioChunk({
+                  type: 'key',
+                  timestamp: synth,
+                  duration: c.dur,
+                  data: new Uint8Array(c.data),
+                })
+              );
+              synth += Math.max(1, c.dur);
+            }
+            await dec.flush();
+            dec.close();
+            let sumSq = 0;
+            let count = 0;
+            for (const arr of decoded) {
+              for (let i = 0; i < arr.length; i++) {
+                sumSq += arr[i] * arr[i];
+                count += 1;
+              }
+            }
+            const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+            return {
+              label,
+              supported: true,
+              frames: count,
+              chunks: decoded.length,
+              rms: Number(rms.toFixed(4)),
+            };
+          };
+          const aacRes = await testCodec('aac', aacIn);
+          const opusRes = await testCodec('opus', opusIn);
+          const ctx = new AudioContext();
+          await ctx.resume().catch(() => {});
+          const state = ctx.state;
+          await ctx.close().catch(() => {});
+          return { aacRes, opusRes, topCtxState: state };
+        },
+        serialize(rAac),
+        serialize(rOpus)
+      );
+
+      const runSplitAudioCheck = async (route) => {
+        const sub = await browser.newPage();
+        await sub.setViewport({ width: 1280, height: 720 });
+        try {
+          await sub.goto(`${baseUrl}${route}`, { waitUntil: 'domcontentloaded' });
+          await sub.evaluate(() => window.__benchReady);
+          await waitForVscController(sub);
+          await setReverseSpeed(sub, -1.0);
+          await sub.waitForFunction(
+            () =>
+              document.getElementById('v')?.vsc?.reverseController?.getMode?.() === 'tier1-playing',
+            { timeout: 10000 }
+          );
+          await sleep(1200);
+          const diag = await sub.evaluate(() => window.__vscReverseDiag || null);
+          await setReverseSpeed(sub, 1.0);
+          return diag;
+        } finally {
+          await sub.close().catch(() => {});
+          await sleep(300);
+        }
+      };
+
+      const splitAacDiag = await runSplitAudioCheck('/yt-audio-aac');
+      const splitOpusDiag = await runSplitAudioCheck('/yt-audio-opus');
+      const h264Res = results.find((r) => r.label === '1080p60 H.264 fMP4 (B-frames)');
+      const pass =
+        audioCheck.aacRes.supported &&
+        audioCheck.aacRes.rms > 0.01 &&
+        audioCheck.opusRes.supported &&
+        audioCheck.opusRes.rms > 0.01 &&
+        audioCheck.topCtxState === 'running' &&
+        h264Res?.audioContextState === 'running' &&
+        h264Res?.audioTrackCaptured === true &&
+        (h264Res?.decodedAudioBlocks ?? 0) > 0 &&
+        (h264Res?.playedAudioBlocks ?? 0) >= Math.min(4, h264Res?.decodedAudioBlocks ?? 0) &&
+        splitAacDiag?.audioContextState === 'running' &&
+        splitAacDiag?.audioTrackCaptured === true &&
+        (splitAacDiag?.decodedAudioBlocks ?? 0) > 0 &&
+        (splitAacDiag?.playedAudioBlocks ?? 0) >=
+          Math.min(3, splitAacDiag?.decodedAudioBlocks ?? 0) &&
+        !splitAacDiag?.audioError &&
+        splitOpusDiag?.audioContextState === 'running' &&
+        splitOpusDiag?.audioTrackCaptured === true &&
+        (splitOpusDiag?.decodedAudioBlocks ?? 0) > 0 &&
+        (splitOpusDiag?.playedAudioBlocks ?? 0) >=
+          Math.min(3, splitOpusDiag?.decodedAudioBlocks ?? 0) &&
+        !splitOpusDiag?.audioError;
+      console.log(
+        `${pass ? '✅' : '❌'} [Bug 3 Real Audio AAC+Opus+TopCtx] aacRms=${audioCheck.aacRes.rms} opusRms=${audioCheck.opusRes.rms} muxed=(${h264Res?.audioContextState},${h264Res?.decodedAudioBlocks}/${h264Res?.playedAudioBlocks}) splitAac=(${splitAacDiag?.audioContextState},${splitAacDiag?.decodedAudioBlocks}/${splitAacDiag?.playedAudioBlocks},err=${splitAacDiag?.audioError || 'none'}) splitOpus=(${splitOpusDiag?.audioContextState},${splitOpusDiag?.decodedAudioBlocks}/${splitOpusDiag?.playedAudioBlocks},err=${splitOpusDiag?.audioError || 'none'})`
+      );
+      return {
+        label: 'Bug 3 Real Audio AAC+Opus+TopCtx',
+        pass,
+        audioCheck,
+        splitAacDiag,
+        splitOpusDiag,
+      };
+    }, 'Bug 3 Real Audio AAC+Opus+TopCtx');
+
+    // Regression Gate D (Bugs 4 & 5): YouTube timestamp progression & play/pause button mirroring
+    await runSafe(async (tab) => {
+      await tab.goto(`${baseUrl}/yt-ui`, { waitUntil: 'domcontentloaded' });
+      await tab.evaluate(() => window.__benchReady);
+      await waitForVscController(tab);
+      await setReverseSpeed(tab, -1.0);
+      await tab.waitForFunction(
+        () => document.getElementById('v')?.vsc?.reverseController?.getMode?.() === 'tier1-playing',
+        { timeout: 10000 }
+      );
+      await sleep(300);
+      const s1 = await tab.evaluate(() => ({
+        time: document.querySelector('.ytp-time-current').textContent,
+        aria: document.querySelector('.ytp-play-button').getAttribute('aria-label'),
+        playingClass: document.getElementById('movie_player').classList.contains('playing-mode'),
+        overlayDisplay: document.querySelector('.ytp-pause-overlay').style.display,
+      }));
+      await sleep(1300);
+      const s2 = await tab.evaluate(() => ({
+        time: document.querySelector('.ytp-time-current').textContent,
+      }));
+      // Click play/pause button -> pauses reverse (flips aria to Play)
+      await tab.evaluate(() => document.querySelector('.ytp-play-button').click());
+      await sleep(150);
+      const sPaused = await tab.evaluate(() => ({
+        aria: document.querySelector('.ytp-play-button').getAttribute('aria-label'),
+        paused: document.getElementById('v').vsc.reverseController.isPaused(),
+      }));
+      // Return to +1.00 -> restores original DOM
+      await setReverseSpeed(tab, 1.0);
+      await sleep(200);
+      const sRestored = await tab.evaluate(() => ({
+        aria: document.querySelector('.ytp-play-button').getAttribute('aria-label'),
+        overlayDisplay: document.querySelector('.ytp-pause-overlay').style.display,
+      }));
+      const pass =
+        s1.aria === 'Pause (k)' &&
+        s1.playingClass === true &&
+        s1.overlayDisplay === 'none' &&
+        s2.time !== s1.time &&
+        sPaused.paused === true &&
+        sPaused.aria === 'Play (k)' &&
+        sRestored.aria === 'Play (k)' &&
+        sRestored.overlayDisplay === 'block';
+      console.log(
+        `${pass ? '✅' : '❌'} [Bugs 4&5 YouTube UI Sync] time=${s1.time}->${s2.time} btn=${s1.aria}->${sPaused.aria} restoredOverlay=${sRestored.overlayDisplay}`
+      );
+      return { label: 'Bugs 4&5 YouTube UI Sync', pass, s1, s2, sPaused, sRestored };
+    }, 'Bugs 4&5 YouTube UI Sync');
 
     // 32s Continuous Reverse Endurance + rapid -1x <-> +1x toggles + SPA teardown
     console.log('Running 32s continuous reverse endurance & toggle test...');

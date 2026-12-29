@@ -1,9 +1,13 @@
 /**
  * Extension-origin hidden iframe host (`reverse-host.html`).
  *
- * Runs inside chrome-extension:// origin so BOTH `new Worker(gop-worker.js)`
- * AND `AudioContext.audioWorklet.addModule(reverse-audio-worklet.js)` bypass
- * YouTube's strict CSP and Trusted Types with zero console errors.
+ * Runs inside chrome-extension:// origin solely so `new Worker(gop-worker.js)`
+ * bypasses YouTube's strict CSP and Trusted Types with zero console errors.
+ *
+ * Audio playback intentionally runs on a top-level page `AudioContext` in
+ * `ReverseController` (created/resumed synchronously on user hotkey/click) so
+ * Chrome and Brave autoplay policies never leave audio suspended inside a
+ * cross-origin iframe.
  *
  * Security boundary: zero chrome.storage access, validates event.source ===
  * window.parent and the per-session nonce on every message (safe on file:///).
@@ -14,59 +18,6 @@
   let sessionNonce = null;
   let worker = null;
   let controlPort = null;
-  let audioCtx = null;
-  let gainNode = null;
-  let workletNode = null;
-  let currentVolume = 1.0;
-  let currentMuted = false;
-
-  async function initAudio(sampleRate, numberOfChannels) {
-    try {
-      if (workletNode) {
-        workletNode.disconnect();
-        workletNode = null;
-      }
-      if (audioCtx && audioCtx.sampleRate !== sampleRate) {
-        await audioCtx.close().catch(() => {});
-        audioCtx = null;
-        gainNode = null;
-      }
-      if (!audioCtx) {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) {
-          controlPort?.postMessage({ type: 'audio-state', state: 'failed' });
-          return;
-        }
-        audioCtx = new AudioCtx({ sampleRate });
-        gainNode = audioCtx.createGain();
-        gainNode.gain.value = currentMuted ? 0 : currentVolume;
-        gainNode.connect(audioCtx.destination);
-        await audioCtx.audioWorklet.addModule(
-          new URL('reverse-audio-worklet.js', location.href).href
-        );
-      }
-
-      workletNode = new AudioWorkletNode(audioCtx, 'vsc-reverse-audio-sink', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [Math.min(2, Math.max(1, numberOfChannels))],
-      });
-      workletNode.connect(gainNode);
-
-      const channel = new MessageChannel();
-      workletNode.port.postMessage({ type: 'connect', port: channel.port1 }, [channel.port1]);
-      controlPort?.postMessage({ type: 'audio-port', audioPort: channel.port2 }, [channel.port2]);
-      controlPort?.postMessage({ type: 'audio-state', state: audioCtx.state });
-
-      audioCtx.onstatechange = () => {
-        if (audioCtx) {
-          controlPort?.postMessage({ type: 'audio-state', state: audioCtx.state });
-        }
-      };
-    } catch {
-      controlPort?.postMessage({ type: 'audio-state', state: 'failed' });
-    }
-  }
 
   function cleanup() {
     if (worker) {
@@ -80,20 +31,6 @@
         // ignore
       }
       controlPort = null;
-    }
-    if (workletNode) {
-      try {
-        workletNode.port.postMessage({ type: 'close' });
-        workletNode.disconnect();
-      } catch {
-        // ignore
-      }
-      workletNode = null;
-    }
-    if (audioCtx) {
-      audioCtx.close().catch(() => {});
-      audioCtx = null;
-      gainNode = null;
     }
   }
 
@@ -128,12 +65,6 @@
       const mainChannel = new MessageChannel();
       const ctrlChannel = new MessageChannel();
       controlPort = ctrlChannel.port1;
-      controlPort.onmessage = (e) => {
-        const d = e.data;
-        if (d && d.type === 'audio-init') {
-          initAudio(d.sampleRate, d.numberOfChannels);
-        }
-      };
 
       worker.onerror = (err) => {
         window.parent.postMessage(
@@ -177,17 +108,7 @@
       return;
     }
 
-    if (msg.type === 'volume') {
-      currentVolume = Number.isFinite(msg.volume) ? Math.max(0, Math.min(1, msg.volume)) : 1;
-      currentMuted = Boolean(msg.muted);
-      if (gainNode) {
-        gainNode.gain.value = currentMuted ? 0 : currentVolume;
-      }
-    } else if (msg.type === 'resume-audio') {
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-    } else if (msg.type === 'close') {
+    if (msg.type === 'close') {
       cleanup();
     }
   });

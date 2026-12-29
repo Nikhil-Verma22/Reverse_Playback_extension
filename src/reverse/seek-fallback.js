@@ -22,18 +22,21 @@ export class SeekFallback {
     this.video = video;
     this.onTimeUpdate = callbacks.onTimeUpdate || null;
     this.onReachStart = callbacks.onReachStart || null;
+    this.onBufferingChange = callbacks.onBufferingChange || null;
 
     this.speed = -1.0;
     this.playheadSec = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
     this.running = false;
     this.paused = false;
     this.hiddenPaused = false;
+    this.buffering = false;
     this.inFlight = false;
     this.gen = 0;
 
     this._lastStepAt = 0;
     this._watchdogTimer = null;
     this._seekedHandler = null;
+    this._canPlayHandler = null;
     this._stepTimer = null;
   }
 
@@ -150,6 +153,14 @@ export class SeekFallback {
     return this.playheadSec;
   }
 
+  _setBuffering(active) {
+    const next = Boolean(active);
+    if (this.buffering !== next) {
+      this.buffering = next;
+      this.onBufferingChange?.(next);
+    }
+  }
+
   _cancelPending() {
     this.gen += 1;
     this.inFlight = false;
@@ -165,6 +176,11 @@ export class SeekFallback {
       this.video.removeEventListener('seeked', this._seekedHandler);
       this._seekedHandler = null;
     }
+    if (this._canPlayHandler) {
+      this.video.removeEventListener('canplay', this._canPlayHandler);
+      this._canPlayHandler = null;
+    }
+    this._setBuffering(false);
   }
 
   _scheduleNextStep(delayMs) {
@@ -230,6 +246,39 @@ export class SeekFallback {
       if (!this.running || this.paused || this.hiddenPaused) {
         return;
       }
+
+      // On network starvation (seeked watchdog fired while readyState < 3), hold
+      // playhead steady instead of drifting backward, surface buffering UI, and
+      // resume automatically as soon as canplay/seeked fires.
+      const readyState = Number.isFinite(this.video.readyState) ? this.video.readyState : 4;
+      if (timedOut && readyState < 3) {
+        this._setBuffering(true);
+        const onRecover = () => {
+          if (myGen !== this.gen) {
+            return;
+          }
+          if (this._canPlayHandler) {
+            this.video.removeEventListener('canplay', this._canPlayHandler);
+            this._canPlayHandler = null;
+          }
+          if (this._seekedHandler) {
+            this.video.removeEventListener('seeked', this._seekedHandler);
+            this._seekedHandler = null;
+          }
+          this._setBuffering(false);
+          if (this.running && !this.paused && !this.hiddenPaused) {
+            this._lastStepAt = performance.now();
+            this._scheduleNextStep(0);
+          }
+        };
+        this._canPlayHandler = onRecover;
+        this._seekedHandler = onRecover;
+        this.video.addEventListener('canplay', onRecover, { once: true });
+        this.video.addEventListener('seeked', onRecover, { once: true });
+        return;
+      }
+
+      this._setBuffering(false);
 
       const actualTime = Number.isFinite(this.video.currentTime)
         ? Math.max(0, this.video.currentTime)

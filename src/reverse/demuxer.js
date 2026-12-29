@@ -148,6 +148,7 @@ export class Demuxer {
     bytes,
     timestampOffset = 0,
     mode = 'segments',
+    includeEmbeddedAudio = false,
   }) {
     const initRes = await this.parseInit({ initId, format, kind, bytes: initBytes });
     if (!initRes.ok) {
@@ -177,10 +178,28 @@ export class Demuxer {
       }
 
       const config = await track.getDecoderConfig();
-      if (kind === 'audio' && config) {
-        initEntry.audioConfig = config;
-      } else if (kind === 'video' && config) {
-        initEntry.videoConfig = config;
+      if (config) {
+        // Clone description bytes so downstream VideoDecoder/AudioDecoder transfer
+        // or mutation can never detach or corrupt the cached init config.
+        const clonedConfig = config.description
+          ? {
+              ...config,
+              description: new Uint8Array(
+                config.description instanceof ArrayBuffer
+                  ? config.description
+                  : new Uint8Array(
+                      config.description.buffer,
+                      config.description.byteOffset,
+                      config.description.byteLength
+                    )
+              ).slice(),
+            }
+          : { ...config };
+        if (kind === 'audio') {
+          initEntry.audioConfig = clonedConfig;
+        } else if (kind === 'video') {
+          initEntry.videoConfig = clonedConfig;
+        }
       }
 
       const sink = new EncodedPacketSink(track);
@@ -235,6 +254,74 @@ export class Demuxer {
         });
       }
 
+      let embeddedAudioChunks = null;
+      if (includeEmbeddedAudio && kind === 'video') {
+        try {
+          const at = await input.getPrimaryAudioTrack();
+          if (at) {
+            const aCfg = await at.getDecoderConfig();
+            if (aCfg) {
+              initEntry.audioConfig = aCfg.description
+                ? {
+                    ...aCfg,
+                    description: new Uint8Array(
+                      aCfg.description instanceof ArrayBuffer
+                        ? aCfg.description
+                        : new Uint8Array(
+                            aCfg.description.buffer,
+                            aCfg.description.byteOffset,
+                            aCfg.description.byteLength
+                          )
+                    ).slice(),
+                  }
+                : { ...aCfg };
+            }
+            const aSink = new EncodedPacketSink(at);
+            const rawAudio = [];
+            for await (const pkt of aSink.packets()) {
+              rawAudio.push({
+                type: 'key',
+                timestampSec: pkt.timestamp,
+                durationSec: pkt.duration,
+                data: pkt.data instanceof Uint8Array ? pkt.data : new Uint8Array(pkt.data),
+              });
+            }
+            if (rawAudio.length > 0) {
+              embeddedAudioChunks = [];
+              for (let i = 0; i < rawAudio.length; i++) {
+                const p = rawAudio[i];
+                const tsUs = Math.round(p.timestampSec * 1e6) + offsetUs;
+                let durUs =
+                  Number.isFinite(p.durationSec) && p.durationSec > 0
+                    ? Math.round(p.durationSec * 1e6)
+                    : 0;
+                if (durUs === 0) {
+                  if (i + 1 < rawAudio.length) {
+                    const delta = Math.abs(
+                      Math.round(rawAudio[i + 1].timestampSec * 1e6) -
+                        Math.round(p.timestampSec * 1e6)
+                    );
+                    durUs = delta > 0 ? delta : 21333;
+                  } else {
+                    durUs = 21333;
+                  }
+                }
+                embeddedAudioChunks.push({
+                  type: 'key',
+                  timestampUs: tsUs,
+                  durationUs: durUs,
+                  data: p.data,
+                  initId,
+                  segSeq,
+                });
+              }
+            }
+          }
+        } catch {
+          // Embedded audio extraction is best-effort and must never fail video demux.
+        }
+      }
+
       return {
         ok: true,
         chunks,
@@ -242,6 +329,7 @@ export class Demuxer {
         endSec: maxEndPtsUs / 1e6,
         videoConfig: initEntry.videoConfig,
         audioConfig: initEntry.audioConfig,
+        embeddedAudioChunks,
       };
     } catch {
       return { ok: false, reason: 'no-parseable-segment' };

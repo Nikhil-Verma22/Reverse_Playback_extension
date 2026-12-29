@@ -545,8 +545,32 @@ class ActionHandler {
     }
     this.writeRate(video, targetSpeed);
     if (Number.isFinite(resumePos)) {
+      let safePos = Math.max(0, resumePos);
       try {
-        video.currentTime = resumePos;
+        const b = video.buffered;
+        if (b && b.length > 0) {
+          let inside = false;
+          let nearest = null;
+          let nearestDist = Infinity;
+          for (let i = 0; i < b.length; i++) {
+            const start = b.start(i);
+            const end = b.end(i);
+            if (safePos >= start - 0.05 && safePos <= end + 0.05) {
+              inside = true;
+              break;
+            }
+            const candidate = safePos < start ? start : end;
+            const dist = Math.abs(candidate - safePos);
+            if (dist < nearestDist) {
+              nearestDist = dist;
+              nearest = candidate;
+            }
+          }
+          if (!inside && nearest !== null) {
+            safePos = Math.max(0, nearest);
+          }
+        }
+        video.currentTime = safePos;
       } catch {
         // Ignore seek errors on unloaded media or test mocks
       }
@@ -555,6 +579,13 @@ class ActionHandler {
       const p = video.play?.();
       if (p && typeof p.catch === 'function') {
         p.catch(() => {});
+      }
+      // Forward-playback recovery guard: if exiting reverse right after a YouTube
+      // quality switch leaves <video> stuck below HAVE_FUTURE_DATA despite buffered
+      // data, nudge once into a buffered point and re-issue play().
+      const vsc = video.vsc;
+      if (vsc && typeof vsc.scheduleForwardRecovery === 'function') {
+        vsc.scheduleForwardRecovery();
       }
     }
     this.syncIndicator(video, targetSpeed);
@@ -627,10 +658,18 @@ class ActionHandler {
       const isReverse = numericSpeed < 0;
       const isZero = numericSpeed === 0;
       const isPaused = isZero || Boolean(video.vsc?.reverseController?.isPaused?.());
+      const isBuffering =
+        (isReverse || isZero) &&
+        !isPaused &&
+        Boolean(video.vsc?.reverseController?.isBuffering?.());
       shadowCtrl.classList.toggle('vsc-reverse', isReverse);
       shadowCtrl.classList.toggle('vsc-reverse-paused', (isReverse || isZero) && isPaused);
+      shadowCtrl.classList.toggle('vsc-reverse-buffering', isBuffering);
       if (isReverse || isZero) {
-        shadowCtrl.setAttribute?.('data-vsc-reverse', isPaused ? 'paused' : 'true');
+        shadowCtrl.setAttribute?.(
+          'data-vsc-reverse',
+          isPaused ? 'paused' : isBuffering ? 'buffering' : 'true'
+        );
       } else {
         shadowCtrl.removeAttribute?.('data-vsc-reverse');
       }

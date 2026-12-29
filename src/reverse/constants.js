@@ -22,10 +22,14 @@ export const REVERSE_DEFAULTS = Object.freeze({
   audioMaxSpeed: -0.25,
   prefetchLeadSec: 6.0,
   nudgeStepSec: 8.0,
-  nudgeCooldownMs: 1500,
-  nudgeTimeoutMs: 3000,
-  maxNoProgressNudges: 2,
-  seekWatchdogMs: 1500,
+  nudgeCooldownMs: 2500,
+  nudgeTimeoutMs: 12000,
+  maxNoProgressNudges: 3,
+  qualitySwitchResumeTimeoutMs: 4000,
+  forwardRecoveryTimeoutMs: 1200,
+  uiSyncIntervalMs: 125,
+  audioBlockAheadSec: 1.2,
+  seekWatchdogMs: 2000,
   fastSeekThreshold: -4.0,
   maxDecodeQueueSize: 8,
   hiddenDecoderCloseMs: 5000,
@@ -176,6 +180,23 @@ export function computeLogicalTargetSpeed(
   return round2(Math.min(maxLogical, Math.max(minLogical, target)));
 }
 
+/**
+ * Format media seconds matching YouTube's timestamp convention (`M:SS` or `H:MM:SS`).
+ * @param {number} seconds
+ * @returns {string}
+ */
+export function formatMediaTime(seconds) {
+  const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const ss = String(secs).padStart(2, '0');
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${ss}`;
+  }
+  return `${mins}:${ss}`;
+}
+
 if (typeof window !== 'undefined') {
   window.VSC = window.VSC || {};
   window.VSC.ReverseConstants = {
@@ -186,5 +207,6 @@ if (typeof window !== 'undefined') {
     MESSAGE_CHANNELS,
     BRIDGE_MESSAGE_TYPES,
     computeLogicalTargetSpeed,
+    formatMediaTime,
   };
 }
