@@ -121,10 +121,21 @@ describe('ActionHandler', () => {
     actionHandler.runAction('faster', 1.0);
     expect(mockVideo.playbackRate).toBe(16.0);
 
-    // Test minimum speed
+    // Crossing below minimum enters negative logical speed without assigning
+    // negative playbackRate to the native HTMLMediaElement.
     mockVideo.playbackRate = 0.07;
     actionHandler.runAction('slower', 0.1);
     expect(mockVideo.playbackRate).toBe(0.07);
+    expect(mockVideo.vsc.reverseActive).toBe(true);
+    expect(mockVideo.vsc.logicalSpeed).toBe(-0.07);
+
+    // With reverseEnabled=false, preserves upstream 0.07 floor.
+    mockVideo.vsc.deactivateReverse(0.07);
+    mockVideo.playbackRate = 0.07;
+    config.settings.reverseEnabled = false;
+    actionHandler.runAction('slower', 0.1);
+    expect(mockVideo.playbackRate).toBe(0.07);
+    expect(mockVideo.vsc.reverseActive).toBe(false);
   });
 
   it('ActionHandler should handle pause action', async () => {
@@ -807,9 +818,16 @@ describe('ActionHandler', () => {
     await actionHandler.adjustSpeed(video, 20.0); // Above maximum
     expect(video.playbackRate).toBe(16.0); // Should clamp to maximum
 
-    // Test negative speed (should clamp to minimum)
+    // Negative speed enters logical reverse mode without writing playbackRate < 0
     await actionHandler.adjustSpeed(video, -1.0);
-    expect(video.playbackRate).toBe(0.07);
+    expect(video.playbackRate).toBe(16.0);
+    expect(video.vsc.reverseActive).toBe(true);
+    expect(video.vsc.logicalSpeed).toBe(-1.0);
+
+    // Cleanly return to positive speed
+    await actionHandler.adjustSpeed(video, 1.0);
+    expect(video.vsc.reverseActive).toBe(false);
+    expect(video.playbackRate).toBe(1.0);
   });
 
   // COMPREHENSIVE PHASE 6 TESTS

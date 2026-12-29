@@ -70,6 +70,44 @@ class VideoSpeedExtension {
       window.VSC.initialized = true;
       this.eventManager.setupEventListeners(document);
 
+      this._ytNavigateHandler = () => {
+        const videos = window.VSC.stateManager ? window.VSC.stateManager.getAllMediaElements() : [];
+        for (const video of videos) {
+          video.vsc?.reverseController?.handleNavigation();
+        }
+      };
+      window.addEventListener('yt-navigate-finish', this._ytNavigateHandler);
+
+      this._reverseStorageHandler = (e) => {
+        if (e.detail?.reverseEnabled?.newValue === false) {
+          const videos = window.VSC.stateManager
+            ? window.VSC.stateManager.getAllMediaElements()
+            : [];
+          for (const video of videos) {
+            if (video.vsc?.reverseActive) {
+              const { resumePos, wasPlaying } = video.vsc.deactivateReverse(1.0);
+              if (Number.isFinite(resumePos)) {
+                try {
+                  video.currentTime = resumePos;
+                } catch {
+                  // Ignore unloaded/mock seek errors
+                }
+              }
+              const targetRate = wasPlaying ? 1.0 : video.playbackRate;
+              this.actionHandler?.writeRate(video, targetRate);
+              this.actionHandler?.syncIndicator(video, targetRate);
+              if (wasPlaying) {
+                const p = video.play?.();
+                if (p && typeof p.catch === 'function') {
+                  p.catch(() => {});
+                }
+              }
+            }
+          }
+        }
+      };
+      document.documentElement.addEventListener('VSC_STORAGE_CHANGED', this._reverseStorageHandler);
+
       this.deferExpensiveOperations(document);
       this.logger.debug('Document initialization completed');
     } catch (error) {
@@ -491,6 +529,18 @@ class VideoSpeedExtension {
       this.eventManager = null;
     }
 
+    if (this._ytNavigateHandler) {
+      window.removeEventListener('yt-navigate-finish', this._ytNavigateHandler);
+      this._ytNavigateHandler = null;
+    }
+    if (this._reverseStorageHandler) {
+      document.documentElement.removeEventListener(
+        'VSC_STORAGE_CHANGED',
+        this._reverseStorageHandler
+      );
+      this._reverseStorageHandler = null;
+    }
+
     // Clean up site-specific handlers
     if (this.siteHandlerManager) {
       this.siteHandlerManager.cleanup();
@@ -554,23 +604,22 @@ class VideoSpeedExtension {
         case window.VSC.Constants.MESSAGE_TYPES.SET_SPEED:
           if (message.payload && typeof message.payload.speed === 'number') {
             const { MIN, MAX } = window.VSC.Constants.SPEED_LIMITS;
-            const targetSpeed = Math.min(Math.max(message.payload.speed, MIN), MAX);
+            const rawSpeed = message.payload.speed;
             const authorityBatch = extension.actionHandler.createAuthorityBatch();
             videos.forEach((video) => {
               if (video.vsc) {
-                extension.actionHandler.adjustSpeed(video, targetSpeed, { authorityBatch });
+                extension.actionHandler.adjustSpeed(video, rawSpeed, { authorityBatch });
               } else {
+                const clampedPositive = Math.min(Math.max(rawSpeed, MIN), MAX);
                 // Uncontrolled video (no vsc controller): outside the
                 // arbitration domain, direct write is the only channel.
                 // eslint-disable-next-line no-restricted-syntax
-                video.playbackRate = targetSpeed;
+                video.playbackRate = clampedPositive;
               }
             });
 
             // Log the successful operation
-            window.VSC.logger?.debug(
-              `Set speed to ${targetSpeed} on ${videos.length} media elements`
-            );
+            window.VSC.logger?.debug(`Set speed to ${rawSpeed} on ${videos.length} media elements`);
           }
           break;
 

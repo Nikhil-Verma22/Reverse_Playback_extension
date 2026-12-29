@@ -35,6 +35,10 @@ const RUNTIME_SETTINGS_KEYS = [
   'customCSS',
   'keyBindings',
   'logLevel',
+  'reverseEnabled',
+  'reverseZeroStop',
+  'reverseAudioEnabled',
+  'reverseMemoryBudgetMB',
 ];
 
 // --- Minimal test infrastructure ---

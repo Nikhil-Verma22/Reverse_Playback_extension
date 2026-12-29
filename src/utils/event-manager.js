@@ -134,6 +134,8 @@ class EventManager {
         event.preventDefault();
         event.stopPropagation();
       }
+    } else if (this.handleReversePlaybackKey(event, mediaElements)) {
+      return false;
     } else {
       // Unhandled key — possibly a native site shortcut. Whether it counts
       // as gesture evidence is the classifier's ruling (native speed
@@ -145,6 +147,49 @@ class EventManager {
     }
 
     return false;
+  }
+
+  /**
+   * Intercept plain Space / KeyK when reverse playback owns a video so
+   * YouTube's native play/pause overlay does not desynchronize.
+   * @param {KeyboardEvent} event
+   * @param {HTMLMediaElement[]} mediaElements
+   * @returns {boolean} True if handled
+   * @private
+   */
+  handleReversePlaybackKey(event, mediaElements) {
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) {
+      return false;
+    }
+    const isPlayPause = event.code === 'Space' || event.code === 'KeyK';
+    if (!isPlayPause) {
+      return false;
+    }
+    const origin = this.keyOrigin(event);
+    if (
+      origin &&
+      (origin.nodeName === 'BUTTON' ||
+        origin.nodeName === 'A' ||
+        origin.nodeName === 'SELECT' ||
+        origin.nodeName === 'SUMMARY' ||
+        origin.getAttribute?.('role') === 'button')
+    ) {
+      return false;
+    }
+
+    const activeReverse = mediaElements.filter(
+      (el) => el.vsc?.reverseActive && el.vsc?.reverseController
+    );
+    if (activeReverse.length === 0) {
+      return false;
+    }
+
+    for (const el of activeReverse) {
+      el.vsc.reverseController.togglePause();
+    }
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    return true;
   }
 
   /**
@@ -475,9 +520,9 @@ class EventManager {
     // Get the actual video element (handle shadow DOM)
     const video = event.composedPath ? event.composedPath()[0] : event.target;
 
-    // Skip if no VSC controller attached
-    if (!video.vsc) {
-      window.VSC.logger.debug('Skipping ratechange - no VSC controller attached');
+    // Skip if no VSC controller attached or reverse engine owns this element
+    if (!video.vsc || video.vsc.reverseActive) {
+      window.VSC.logger.debug('Skipping ratechange - no VSC controller or reverse mode active');
       return;
     }
 

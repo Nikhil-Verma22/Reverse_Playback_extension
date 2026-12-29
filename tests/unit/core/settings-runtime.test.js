@@ -23,6 +23,10 @@ const RUNTIME_KEYS = [
   'customCSS',
   'keyBindings',
   'logLevel',
+  'reverseEnabled',
+  'reverseZeroStop',
+  'reverseAudioEnabled',
+  'reverseMemoryBudgetMB',
   'lastSpeed',
 ];
 

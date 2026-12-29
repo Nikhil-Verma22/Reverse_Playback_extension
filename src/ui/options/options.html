@@ -68,6 +68,45 @@
           <input id="exclusiveKeys" type="checkbox" />
         </div>
       </section>
+
+      <section>
+        <h3>Reverse Playback</h3>
+        <div class="row">
+          <label for="reverseEnabled"
+            >Enable negative playback speeds<br />
+            <em
+              >Allow slowing below 0.07x into reverse video playback (-16.0x to -0.07x).</em
+            ></label
+          >
+          <input id="reverseEnabled" type="checkbox" />
+        </div>
+        <div class="row">
+          <label for="reverseZeroStop"
+            >Stop and pause at 0.00x<br />
+            <em
+              >Pause at 0.00x when crossing zero instead of skipping straight into reverse.</em
+            ></label
+          >
+          <input id="reverseZeroStop" type="checkbox" />
+        </div>
+        <div class="row">
+          <label for="reverseAudioEnabled"
+            >Enable reversed audio<br />
+            <em
+              >Play reversed audio via AudioWorklet between -0.25x and -2.0x on supported MSE
+              streams.</em
+            ></label
+          >
+          <input id="reverseAudioEnabled" type="checkbox" />
+        </div>
+        <div class="row">
+          <label for="reverseMemoryBudgetMB"
+            >Reverse memory budget (MiB)<br />
+            <em>Soft cap for decoded NV12 frame buffers (128–900 MiB). Default: 512.</em></label
+          >
+          <input id="reverseMemoryBudgetMB" type="number" min="128" max="900" step="1" />
+        </div>
+      </section>
     </div>
 
     <!-- ============ ADVANCED TAB ============ -->

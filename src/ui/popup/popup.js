@@ -80,6 +80,11 @@ document.addEventListener('DOMContentLoaded', () => {
       // Update the UI with dynamic values
       updateSpeedControlsUI(slowerStep, fasterStep, resetSpeed);
 
+      const reversePresets = document.querySelector('#reverse-presets');
+      if (reversePresets) {
+        reversePresets.classList.toggle('hide', storage.reverseEnabled === false);
+      }
+
       // Initialize event listeners
       initializeSpeedControls();
     });

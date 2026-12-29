@@ -23,6 +23,10 @@ const RUNTIME_SETTINGS_KEYS = [
   'customCSS',
   'keyBindings',
   'logLevel',
+  'reverseEnabled',
+  'reverseZeroStop',
+  'reverseAudioEnabled',
+  'reverseMemoryBudgetMB',
 ];
 
 /** Record bridge events from the first moment of every document in `page`. */

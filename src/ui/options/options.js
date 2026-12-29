@@ -682,6 +682,22 @@ function validate() {
 
   const regEndsWithFlags = window.VSC.Constants.regEndsWithFlags;
 
+  // Validate reverse memory budget
+  const memInput = document.getElementById('reverseMemoryBudgetMB');
+  if (memInput) {
+    const rawMem = memInput.value.trim();
+    const memNum = Number(rawMem);
+    if (rawMem === '' || !Number.isFinite(memNum) || memNum < 128 || memNum > 900) {
+      status.textContent = 'Error: Reverse memory budget must be between 128 and 900 MiB.';
+      status.classList.add('show', 'error');
+      window.validationTimeout = setTimeout(() => {
+        status.textContent = '';
+        status.classList.remove('show', 'error');
+      }, 5000);
+      return false;
+    }
+  }
+
   // Validate site rules
   const rules = collectSiteRules();
   for (const rule of rules) {
@@ -755,6 +771,12 @@ async function save_options() {
     const controllerOpacity = Number(document.getElementById('controllerOpacity').value);
     const controllerButtonSize = Number(document.getElementById('controllerButtonSize').value);
     const logLevel = parseInt(document.getElementById('logLevel').value);
+    const reverseEnabled = document.getElementById('reverseEnabled')?.checked ?? true;
+    const reverseZeroStop = document.getElementById('reverseZeroStop')?.checked ?? false;
+    const reverseAudioEnabled = document.getElementById('reverseAudioEnabled')?.checked ?? true;
+    const reverseMemoryBudgetMB = Math.round(
+      Number(document.getElementById('reverseMemoryBudgetMB')?.value ?? 512)
+    );
     const siteRules = collectSiteRules();
     const customCSS = document.getElementById('controllerCSS').value;
 
@@ -795,6 +817,10 @@ async function save_options() {
       controllerOpacity: controllerOpacity,
       controllerButtonSize: controllerButtonSize,
       logLevel: logLevel,
+      reverseEnabled: reverseEnabled,
+      reverseZeroStop: reverseZeroStop,
+      reverseAudioEnabled: reverseAudioEnabled,
+      reverseMemoryBudgetMB: reverseMemoryBudgetMB,
       keyBindings: keyBindings,
       siteRules: siteRules,
     };
@@ -842,6 +868,18 @@ async function restore_options() {
     document.getElementById('controllerButtonSize').value = storage.controllerButtonSize;
     document.getElementById('logLevel').value = storage.logLevel;
     document.getElementById('controllerCSS').value = storage.customCSS ?? '';
+    if (document.getElementById('reverseEnabled')) {
+      document.getElementById('reverseEnabled').checked = storage.reverseEnabled ?? true;
+    }
+    if (document.getElementById('reverseZeroStop')) {
+      document.getElementById('reverseZeroStop').checked = storage.reverseZeroStop ?? false;
+    }
+    if (document.getElementById('reverseAudioEnabled')) {
+      document.getElementById('reverseAudioEnabled').checked = storage.reverseAudioEnabled ?? true;
+    }
+    if (document.getElementById('reverseMemoryBudgetMB')) {
+      document.getElementById('reverseMemoryBudgetMB').value = storage.reverseMemoryBudgetMB ?? 512;
+    }
 
     // Render the site rules in force: saved rules, a legacy blacklist, or the
     // defaults — the same list the content bridge enforces.

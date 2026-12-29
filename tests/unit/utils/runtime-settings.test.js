@@ -32,6 +32,10 @@ const PREFERENCE_KEYS = [
   'customCSS',
   'keyBindings',
   'logLevel',
+  'reverseEnabled',
+  'reverseZeroStop',
+  'reverseAudioEnabled',
+  'reverseMemoryBudgetMB',
 ];
 
 /**
@@ -107,6 +111,10 @@ describe('projectPreferences', () => {
       customCSS: '',
       keyBindings: defaultRuntimeBindings(),
       logLevel: LOG_LEVELS.WARNING,
+      reverseEnabled: true,
+      reverseZeroStop: false,
+      reverseAudioEnabled: true,
+      reverseMemoryBudgetMB: 512,
     });
   });
 

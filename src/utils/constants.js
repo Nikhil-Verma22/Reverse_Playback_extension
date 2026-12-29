@@ -22,6 +22,11 @@ import {
   PREFERENCE_DEFAULTS,
   SPEED_LIMITS,
 } from './runtime-settings.js';
+import {
+  LOGICAL_SPEED_LIMITS,
+  REVERSE_DEFAULTS,
+  computeLogicalTargetSpeed,
+} from '../reverse/constants.js';
 import { DEFAULT_SITE_RULES } from './site-pattern.js';
 import { DEFAULT_CONTROLLER_CSS } from '../styles/controller-css-defaults.js';
 
@@ -80,6 +85,9 @@ if (!window.VSC.Constants.DEFAULT_SETTINGS) {
   window.VSC.Constants.LOG_LEVELS = LOG_LEVELS;
   window.VSC.Constants.MESSAGE_TYPES = MESSAGE_TYPES;
   window.VSC.Constants.SPEED_LIMITS = SPEED_LIMITS;
+  window.VSC.Constants.LOGICAL_SPEED_LIMITS = LOGICAL_SPEED_LIMITS;
+  window.VSC.Constants.REVERSE_DEFAULTS = REVERSE_DEFAULTS;
+  window.VSC.Constants.computeLogicalTargetSpeed = computeLogicalTargetSpeed;
   window.VSC.Constants.CONTROLLER_SIZE_LIMITS = CONTROLLER_SIZE_LIMITS;
   window.VSC.Constants.CUSTOM_ACTIONS_NO_VALUES = CUSTOM_ACTIONS_NO_VALUES;
   window.VSC.Constants.PREDEFINED_CODE_MAP = PREDEFINED_CODE_MAP;

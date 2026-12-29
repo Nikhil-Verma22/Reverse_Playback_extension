@@ -33,6 +33,11 @@ class VideoController {
     this.speedBeforeReset = null;
     this.positionBeforeJump = null;
 
+    // Logical speed & reverse playback ownership state (never writes negative playbackRate)
+    this.logicalSpeed = this.video.playbackRate;
+    this.reverseActive = false;
+    this.reverseController = null;
+
     // Attach controller to video element first (needed for adjustSpeed)
     target.vsc = this;
 
@@ -97,7 +102,7 @@ class VideoController {
    * @private
    */
   applyLifecycleSpeed(eventType) {
-    if (this.video.vsc !== this || !this.actionHandler) {
+    if (this.video.vsc !== this || !this.actionHandler || this.reverseActive) {
       return;
     }
 
@@ -182,8 +187,9 @@ class VideoController {
     // Set up control events
     this.controlsManager.setupControlEvents(shadow);
 
-    // Store speed indicator reference
+    // Store speed indicator and shadow controller references
     this.speedIndicator = window.VSC.ShadowDOMManager.getSpeedIndicator(shadow);
+    this.shadowController = window.VSC.ShadowDOMManager.getController(shadow);
 
     // Insert into DOM FIRST — position calculation needs the wrapper in the DOM
     this.insertIntoDOM(document, wrapper, positioning);
@@ -254,15 +260,24 @@ class VideoController {
     // restore guard so initialization-time seeks can explain a 1.0 reset.
     this.handlePlay = mediaEventAction.bind(this);
     this.handleSeekEvidence = (event) => {
+      if (this.reverseActive) {
+        return;
+      }
       this.arbitration.classifier?.observeSeek(this.video, event.timeStamp);
     };
     // A user-driven seek also starts a fresh fight budget (#1617): per-seek
     // rate resets must not add up to a surrender across separate seeks.
     this.handleSeeking = (event) => {
+      if (this.reverseActive) {
+        return;
+      }
       this.handleSeekEvidence(event);
       this.arbitration.onUserSeek(this.video, event.timeStamp);
     };
     this.handleSeek = (event) => {
+      if (this.reverseActive) {
+        return;
+      }
       this.handleSeekEvidence(event);
       if (event.target.readyState < 2) {
         return;
@@ -270,13 +285,17 @@ class VideoController {
       mediaEventAction.call(this, event);
     };
     this.handleMediaInit = (event) => {
+      this.reverseController?.handleNavigation();
       this.syncSourceAvailability();
       this.arbitration.clearEchoTransaction(this.video);
       this.arbitration.classifier?.observeMediaInit(this.video, event.timeStamp);
     };
     // `emptied` is the only signal when a page unloads media by clearing the
     // source and calling load(): no `loadstart` follows, because nothing loads.
-    this.handleEmptied = () => this.syncSourceAvailability();
+    this.handleEmptied = () => {
+      this.reverseController?.handleNavigation();
+      this.syncSourceAvailability();
+    };
 
     // `seeking` covers resets during an active seek; `seeked` refreshes the
     // evidence window after slow seeks while retaining its lifecycle restore.
@@ -345,10 +364,44 @@ class VideoController {
   }
 
   /**
+   * Enter or update negative / zero-stop playback without writing negative playbackRate.
+   * @param {number} speed - Logical speed <= 0
+   */
+  activateReverse(speed) {
+    if (!this.reverseController && window.VSC.ReverseController) {
+      this.reverseController = new window.VSC.ReverseController(this.video, this, this.config);
+    }
+    this.reverseActive = true;
+    this.logicalSpeed = speed;
+    this.arbitration?.syncReverseMode?.(this.video);
+    this.reverseController?.setSpeed(speed);
+  }
+
+  /**
+   * Leave reverse/zero-stop mode and hand ownership back to native positive playback.
+   * @param {number} nextPositiveSpeed
+   * @returns {{resumePos: number|null, wasPlaying: boolean}}
+   */
+  deactivateReverse(nextPositiveSpeed) {
+    const result = this.reverseController
+      ? this.reverseController.deactivate()
+      : { resumePos: null, wasPlaying: false };
+    this.reverseActive = false;
+    this.logicalSpeed = nextPositiveSpeed;
+    return result;
+  }
+
+  /**
    * Remove controller and clean up
    */
   remove() {
     window.VSC.logger.debug('Removing VideoController');
+
+    if (this.reverseController) {
+      this.reverseController.destroy();
+      this.reverseController = null;
+    }
+    this.reverseActive = false;
 
     // A detached controller must not be retained or mutated by a pending
     // visibility flash callback after its media/controller lifecycle ends.

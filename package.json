@@ -61,5 +61,8 @@
     "readdir-glob": {
       "minimatch": "^11.0.1"
     }
+  },
+  "dependencies": {
+    "mediabunny": "^1.66.8"
   }
 }

@@ -20,3 +20,7 @@ coverage
 specs/states/
 specs/*_TTrace_*.tla
 specs/*_TTrace_*.bin
+
+# Read-only reference repositories (never commit or bundle)
+_refs/
+

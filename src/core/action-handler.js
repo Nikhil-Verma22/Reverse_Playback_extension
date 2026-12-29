@@ -234,6 +234,10 @@ class ActionHandler {
    * @param {number} seekSeconds - Seconds to seek
    */
   seek(video, seekSeconds) {
+    if (video.vsc?.reverseActive && video.vsc?.reverseController) {
+      video.vsc.reverseController.seekRelative(seekSeconds);
+      return;
+    }
     // Use site-specific seeking (handlers return true if they handle it)
     window.VSC.siteHandlerManager.handleSeek(video, seekSeconds);
   }
@@ -243,6 +247,10 @@ class ActionHandler {
    * @param {HTMLMediaElement} video - Video element
    */
   pause(video) {
+    if (video.vsc?.reverseActive && video.vsc?.reverseController) {
+      video.vsc.reverseController.togglePause();
+      return;
+    }
     if (video.paused) {
       window.VSC.logger.debug('Resuming video');
       video.play();
@@ -272,7 +280,7 @@ class ActionHandler {
       return;
     }
 
-    const currentSpeed = video.playbackRate;
+    const currentSpeed = video.vsc.reverseActive ? video.vsc.logicalSpeed : video.playbackRate;
 
     if (currentSpeed === target) {
       if (video.vsc.speedBeforeReset !== null) {
@@ -305,6 +313,10 @@ class ActionHandler {
    * @param {HTMLMediaElement} video - Video element
    */
   muted(video) {
+    if (video.vsc?.reverseActive && video.vsc?.reverseController) {
+      video.vsc.reverseController.toggleUserMute();
+      return;
+    }
     video.muted = video.muted !== true;
   }
 
@@ -332,7 +344,10 @@ class ActionHandler {
    */
   setMark(video) {
     window.VSC.logger.debug('Adding marker');
-    video.vsc.mark = video.currentTime;
+    video.vsc.mark =
+      video.vsc?.reverseActive && video.vsc?.reverseController
+        ? video.vsc.reverseController.getPlayheadSec()
+        : video.currentTime;
   }
 
   /**
@@ -348,18 +363,30 @@ class ActionHandler {
       return;
     }
 
-    const currentTime = video.currentTime;
+    const inReverse = Boolean(video.vsc?.reverseActive && video.vsc?.reverseController);
+    const currentTime = inReverse
+      ? video.vsc.reverseController.getPlayheadSec()
+      : video.currentTime;
 
     if (video.vsc.positionBeforeJump !== null && Math.abs(currentTime - video.vsc.mark) < 0.05) {
       // At the marker — toggle back to where we came from
       window.VSC.logger.debug('Jumping back to pre-marker position');
-      video.currentTime = video.vsc.positionBeforeJump;
+      const target = video.vsc.positionBeforeJump;
       video.vsc.positionBeforeJump = null;
+      if (inReverse) {
+        video.vsc.reverseController.seekTo(target);
+      } else {
+        video.currentTime = target;
+      }
     } else {
       // Jump to marker, remembering current position
       window.VSC.logger.debug('Jumping to marker');
       video.vsc.positionBeforeJump = currentTime;
-      video.currentTime = video.vsc.mark;
+      if (inReverse) {
+        video.vsc.reverseController.seekTo(video.vsc.mark);
+      } else {
+        video.currentTime = video.vsc.mark;
+      }
     }
   }
 
@@ -461,35 +488,44 @@ class ActionHandler {
   _adjustSpeedInternal(video, value, options) {
     const { relative = false, authorityBatch } = options;
 
-    // Calculate target speed
-    let targetSpeed;
-    if (relative) {
-      // For relative changes, add to current speed
-      const currentSpeed = video.playbackRate < 0.1 ? 0.0 : video.playbackRate;
-      targetSpeed = currentSpeed + value;
+    const currentSpeed = video.vsc.reverseActive ? video.vsc.logicalSpeed : video.playbackRate;
+    const reverseEnabled =
+      video.tagName === 'VIDEO' && Boolean(this.config.settings.reverseEnabled);
+    const reverseZeroStop = Boolean(this.config.settings.reverseZeroStop);
 
-      // Snap to 1.0x when crossing the 1.0 boundary
-      if ((currentSpeed > 1.0 && targetSpeed < 1.0) || (currentSpeed < 1.0 && targetSpeed > 1.0)) {
-        targetSpeed = 1.0;
-      }
+    const targetSpeed = window.VSC.Constants.computeLogicalTargetSpeed(currentSpeed, value, {
+      relative,
+      reverseEnabled,
+      reverseZeroStop,
+    });
 
+    if (targetSpeed <= 0) {
       window.VSC.logger.debug(
-        `Relative speed calculation: currentSpeed=${currentSpeed} + ${value} = ${targetSpeed}`
+        `Reverse/zero-stop speed target: current=${currentSpeed}, value=${value}, relative=${relative} -> ${targetSpeed}`
       );
-    } else {
-      // For absolute changes, use value directly
-      targetSpeed = value;
-      window.VSC.logger.debug(`Absolute speed set: ${targetSpeed}`);
+      if (typeof video.vsc.activateReverse === 'function') {
+        video.vsc.activateReverse(targetSpeed);
+      } else {
+        video.vsc.reverseActive = true;
+        video.vsc.logicalSpeed = targetSpeed;
+      }
+      this.syncIndicator(video, targetSpeed);
+      this.acknowledgeUserSpeed(video);
+      return;
     }
 
-    // Clamp to valid range
-    targetSpeed = Math.min(
-      Math.max(targetSpeed, window.VSC.Constants.SPEED_LIMITS.MIN),
-      window.VSC.Constants.SPEED_LIMITS.MAX
-    );
+    let resumePos = null;
+    let wasPlaying = false;
+    if (video.vsc.reverseActive && typeof video.vsc.deactivateReverse === 'function') {
+      ({ resumePos, wasPlaying } = video.vsc.deactivateReverse(targetSpeed));
+    } else if (video.vsc.reverseActive) {
+      video.vsc.reverseActive = false;
+      video.vsc.logicalSpeed = targetSpeed;
+    }
 
-    // Round to 2 decimal places to avoid floating point issues
-    targetSpeed = Number(targetSpeed.toFixed(2));
+    window.VSC.logger.debug(
+      `Positive speed target: current=${currentSpeed}, value=${value}, relative=${relative} -> ${targetSpeed}`
+    );
 
     // USER_SET effect row, in order. A user action claims authority with a
     // clean fight budget (cells 5/12); authority must be current BEFORE the
@@ -508,6 +544,19 @@ class ActionHandler {
       this.config.persistAuthority(targetSpeed);
     }
     this.writeRate(video, targetSpeed);
+    if (Number.isFinite(resumePos)) {
+      try {
+        video.currentTime = resumePos;
+      } catch {
+        // Ignore seek errors on unloaded media or test mocks
+      }
+    }
+    if (wasPlaying) {
+      const p = video.play?.();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    }
     this.syncIndicator(video, targetSpeed);
     this.acknowledgeUserSpeed(video);
   }
@@ -561,7 +610,8 @@ class ActionHandler {
    * @param {number} rate - Speed to display
    */
   syncIndicator(video, rate) {
-    const numericSpeed = Number(rate.toFixed(2));
+    const rounded = Number(rate.toFixed(2));
+    const numericSpeed = Object.is(rounded, -0) || Math.abs(rounded) < 0.005 ? 0 : rounded;
     const speedIndicator = video.vsc?.speedIndicator;
     if (!speedIndicator) {
       window.VSC.logger.warn(
@@ -570,6 +620,21 @@ class ActionHandler {
       return;
     }
     speedIndicator.textContent = numericSpeed.toFixed(2);
+
+    const shadowCtrl =
+      video.vsc?.shadowController ?? video.vsc?.div?.shadowRoot?.querySelector?.('#controller');
+    if (shadowCtrl?.classList) {
+      const isReverse = numericSpeed < 0;
+      const isZero = numericSpeed === 0;
+      const isPaused = isZero || Boolean(video.vsc?.reverseController?.isPaused?.());
+      shadowCtrl.classList.toggle('vsc-reverse', isReverse);
+      shadowCtrl.classList.toggle('vsc-reverse-paused', (isReverse || isZero) && isPaused);
+      if (isReverse || isZero) {
+        shadowCtrl.setAttribute?.('data-vsc-reverse', isPaused ? 'paused' : 'true');
+      } else {
+        shadowCtrl.removeAttribute?.('data-vsc-reverse');
+      }
+    }
   }
 }
 

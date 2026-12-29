@@ -115,6 +115,26 @@ class ShadowDOMManager {
       .draggable:active {
         cursor: -webkit-grabbing;
       }
+
+      #controller.vsc-reverse .draggable,
+      #controller.vsc-reverse-paused .draggable {
+        width: auto;
+        min-width: 2.8em;
+        padding: 0 0.25em;
+        color: #ff8a65;
+      }
+
+      #controller.vsc-reverse .draggable::before {
+        content: '◀ ';
+        font-size: 0.78em;
+        opacity: 0.9;
+      }
+
+      #controller.vsc-reverse-paused .draggable::before {
+        content: '❚❚ ';
+        font-size: 0.72em;
+        opacity: 0.9;
+      }
       
       button {
         opacity: 1;

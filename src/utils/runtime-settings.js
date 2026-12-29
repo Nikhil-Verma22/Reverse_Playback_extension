@@ -51,6 +51,12 @@ function readLogLevel(value) {
   return Object.values(LOG_LEVELS).includes(level) ? level : undefined;
 }
 
+/** Clamped integer memory budget in MiB [128, 900]. */
+function readMemoryBudgetMB(value) {
+  const n = readNumber(value);
+  return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)));
+}
+
 /** The binding fields the page script reads. Options-page metadata stays out. */
 const BINDING_FIELDS = ['action', 'value', 'code', 'keyCode', 'key'];
 const MODIFIERS = ['shift', 'ctrl', 'alt', 'meta'];
@@ -123,6 +129,10 @@ const PREFERENCES = Object.freeze({
   customCSS: preference('', readString), // adopted alongside the built-in CSS
   keyBindings: preference(DEFAULT_KEY_BINDINGS, readKeyBindings),
   logLevel: preference(LOG_LEVELS.WARNING, readLogLevel),
+  reverseEnabled: preference(true, readBoolean),
+  reverseZeroStop: preference(false, readBoolean),
+  reverseAudioEnabled: preference(true, readBoolean),
+  reverseMemoryBudgetMB: preference(512, readMemoryBudgetMB),
 });
 
 /** The default of every runtime preference. The stored defaults build on it. */

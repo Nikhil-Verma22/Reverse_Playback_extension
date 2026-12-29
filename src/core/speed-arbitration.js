@@ -381,6 +381,9 @@ class SpeedArbitration {
    * @private
    */
   completeTemporaryOverride(video, observedRate, event = null) {
+    if (video.vsc?.reverseActive) {
+      return false;
+    }
     const A = window.VSC.SpeedArbiter;
     this.clearTemporaryReleaseTimer(video);
     const { state, conflict } = this.stateFor(video);
@@ -519,7 +522,7 @@ class SpeedArbitration {
     this.applyState(conflict, next);
 
     if (next.fightCount > previousFightCount) {
-      this.armFightTimer(conflict);
+      this.armFightTimer(conflict, video);
       // The arbiter marks every correction after a fight's first as silent;
       // a causally proven synchronous veto needs no announced attempt at all.
       const silent =
@@ -588,12 +591,32 @@ class SpeedArbitration {
   }
 
   /**
+   * Clear pending conflict timers, temporary overrides, write tokens, and echo
+   * transactions when a media element enters reverse/zero-stop ownership.
+   * @param {HTMLMediaElement} video
+   */
+  syncReverseMode(video) {
+    const conflict = this.conflicts.get(video);
+    if (conflict) {
+      this.clearFightTimer(conflict);
+      conflict.temporaryOverride = false;
+      conflict.fightCount = 0;
+    }
+    this.pendingWrites.delete(video);
+    this.clearEchoTransaction(video);
+    this.clearTemporaryReleaseTimer(video);
+  }
+
+  /**
    * Return the lifecycle write target for one media element, if it remains
    * locally enforcing shared authority.
    * @param {HTMLMediaElement} video
    * @returns {number|null}
    */
   lifecycleTarget(video) {
+    if (video.vsc?.reverseActive) {
+      return null;
+    }
     const A = window.VSC.SpeedArbiter;
     const { state, conflict } = this.stateFor(video);
     const { state: next, effects } = A.step(state, { type: A.EVENTS.LIFECYCLE });
@@ -622,7 +645,7 @@ class SpeedArbitration {
    * @param {Object|null} conflict
    * @private
    */
-  armFightTimer(conflict) {
+  armFightTimer(conflict, video) {
     if (!conflict) {
       return;
     }
@@ -632,6 +655,9 @@ class SpeedArbitration {
       this.timedConflicts.delete(conflict);
       conflict.fightTimer = null;
       if (conflict.epoch === epoch && epoch === this.authorityEpoch) {
+        if (video?.vsc?.reverseActive) {
+          return;
+        }
         const A = window.VSC.SpeedArbiter;
         const { state } = A.step(
           {
