@@ -19,6 +19,7 @@
 import { REVERSE_DEFAULTS, formatMediaTime } from './constants.js';
 
 const PAUSE_ICON_PATH = 'M 12,26 16,26 16,10 12,10 z M 21,26 25,26 25,10 21,10 z';
+const PLAY_ICON_PATH = 'M 12,26 18.5,22 18.5,14 12,10 z M 18.5,22 25,18 25,18 18.5,14 z';
 
 function findYouTubePlayer(video) {
   if (!video || typeof video.closest !== 'function') {
@@ -54,6 +55,8 @@ export class YouTubeUiSync {
     this.player = findYouTubePlayer(video);
     this.active = false;
     this.draggingScrubber = false;
+    this._suppressNextBarClick = false;
+    this._lastSeekSec = NaN;
     this.lastUiSyncAt = 0;
 
     this._saved = null;
@@ -61,6 +64,8 @@ export class YouTubeUiSync {
     this._onPointerDown = null;
     this._onPointerMove = null;
     this._onPointerUp = null;
+    this._onPointerCancel = null;
+    this._onWindowBlur = null;
   }
 
   isYouTube() {
@@ -82,7 +87,10 @@ export class YouTubeUiSync {
       null;
     const playBtn = p.querySelector?.('.ytp-play-button') || null;
     const playPath = playBtn?.querySelector?.('svg path') || null;
-    const pauseOverlay = p.querySelector?.('.ytp-pause-overlay') || null;
+    const pauseOverlay =
+      p.querySelector?.('.ytp-pause-overlay-container') ||
+      p.querySelector?.('.ytp-pause-overlay') ||
+      null;
 
     this._saved = {
       timeEl,
@@ -104,7 +112,7 @@ export class YouTubeUiSync {
       hadPausedMode: p.classList?.contains('paused-mode') ?? false,
     };
 
-    const seekFromEvent = (event) => {
+    const seekFromEvent = (event, dedupe = false) => {
       const targetBar = this._saved?.barEl;
       if (!targetBar || typeof targetBar.getBoundingClientRect !== 'function') {
         return;
@@ -119,6 +127,14 @@ export class YouTubeUiSync {
       }
       const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
       const targetSec = frac * duration;
+      if (
+        dedupe &&
+        Number.isFinite(this._lastSeekSec) &&
+        Math.abs(targetSec - this._lastSeekSec) < 0.01
+      ) {
+        return;
+      }
+      this._lastSeekSec = targetSec;
       this.sync(targetSec, true, true);
       this.onSeek?.(targetSec);
     };
@@ -131,10 +147,10 @@ export class YouTubeUiSync {
       if (!target || typeof target.closest !== 'function') {
         return;
       }
-      // Never intercept settings menu, quality selector, volume, captions, or fullscreen.
+      // Never intercept settings menu, quality selector, volume, captions, end-screen, ads, or fullscreen.
       if (
         target.closest(
-          '.ytp-settings-menu, .ytp-popup, .ytp-settings-button, .ytp-mute-button, .ytp-volume-panel, .ytp-fullscreen-button, .ytp-subtitles-button, .ytp-size-button, .ytp-miniplayer-button, .ytp-next-button, .ytp-prev-button, vsc-controller'
+          '.ytp-settings-menu, .ytp-popup, .ytp-settings-button, .ytp-mute-button, .ytp-volume-panel, .ytp-fullscreen-button, .ytp-subtitles-button, .ytp-size-button, .ytp-miniplayer-button, .ytp-next-button, .ytp-prev-button, .ytp-ce-element, .ytp-cards-teaser, .ytp-ad-skip-button, .ytp-endscreen-content, vsc-controller'
         )
       ) {
         return;
@@ -148,7 +164,11 @@ export class YouTubeUiSync {
       if (target.closest('.ytp-progress-bar, .ytp-progress-bar-container')) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        seekFromEvent(event);
+        if (this._suppressNextBarClick) {
+          this._suppressNextBarClick = false;
+          return;
+        }
+        seekFromEvent(event, false);
         return;
       }
       if (
@@ -169,9 +189,11 @@ export class YouTubeUiSync {
       const target = event.target;
       if (target?.closest?.('.ytp-progress-bar, .ytp-progress-bar-container')) {
         this.draggingScrubber = true;
+        this._suppressNextBarClick = true;
+        this._lastSeekSec = NaN;
         event.preventDefault();
         event.stopImmediatePropagation();
-        seekFromEvent(event);
+        seekFromEvent(event, false);
       }
     };
 
@@ -181,7 +203,7 @@ export class YouTubeUiSync {
       }
       event.preventDefault();
       event.stopImmediatePropagation();
-      seekFromEvent(event);
+      seekFromEvent(event, true);
     };
 
     this._onPointerUp = (event) => {
@@ -191,13 +213,25 @@ export class YouTubeUiSync {
       this.draggingScrubber = false;
       event.preventDefault();
       event.stopImmediatePropagation();
-      seekFromEvent(event);
+      seekFromEvent(event, true);
+    };
+
+    this._onPointerCancel = () => {
+      this.draggingScrubber = false;
+      this._suppressNextBarClick = false;
+    };
+
+    this._onWindowBlur = () => {
+      this.draggingScrubber = false;
+      this._suppressNextBarClick = false;
     };
 
     p.addEventListener('click', this._onClick, true);
     p.addEventListener('pointerdown', this._onPointerDown, true);
     window.addEventListener('pointermove', this._onPointerMove, true);
     window.addEventListener('pointerup', this._onPointerUp, true);
+    window.addEventListener('pointercancel', this._onPointerCancel, true);
+    window.addEventListener('blur', this._onWindowBlur);
   }
 
   /**
@@ -259,8 +293,8 @@ export class YouTubeUiSync {
         s.playBtn.setAttribute('data-title-no-tooltip', label);
       }
       if (s.playPath) {
-        const targetD = isPlayingReverse ? PAUSE_ICON_PATH : s.pathD;
-        if (targetD && s.playPath.getAttribute('d') !== targetD) {
+        const targetD = isPlayingReverse ? PAUSE_ICON_PATH : PLAY_ICON_PATH;
+        if (s.playPath.getAttribute('d') !== targetD) {
           s.playPath.setAttribute('d', targetD);
         }
       }

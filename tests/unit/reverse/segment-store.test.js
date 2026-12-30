@@ -88,7 +88,7 @@ describe('SegmentStore', () => {
     const initPart = new Uint8Array([
       0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02, 0x16, 0x54, 0xae, 0x6b, 0x03,
     ]);
-    const cluster = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x09, 0x08, 0x07]);
+    const cluster = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x83, 0x09, 0x08, 0x07]);
     const emitted = store.appendSegment({
       sourceId: 's1',
       trackId: 't1',
@@ -102,6 +102,29 @@ describe('SegmentStore', () => {
     expect(init.bytes.byteLength).toBe(initPart.byteLength);
     expect(init.bytes.buffer.byteLength).toBe(initPart.byteLength);
     expect(emitted[0].bytes.byteLength).toBe(cluster.byteLength);
+  });
+
+  it('sniffs WebM magic bytes before stale MP4 mimeType after SourceBuffer.changeType()', () => {
+    const store = new SegmentStore();
+    store.registerTrack({
+      sourceId: 's1',
+      trackId: 't1',
+      kind: 'video',
+      mimeType: 'video/mp4; codecs="avc1.4d4028"',
+    });
+    const initPart = new Uint8Array([
+      0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02, 0x16, 0x54, 0xae, 0x6b, 0x03,
+    ]);
+    const cluster = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x83, 0x09, 0x08, 0x07]);
+    const emitted = store.appendSegment({
+      sourceId: 's1',
+      trackId: 't1',
+      kind: 'video',
+      mimeType: 'video/mp4; codecs="avc1.4d4028"',
+      bytes: concat(initPart, cluster),
+    });
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].format).toBe('webm');
   });
 
   it('reuses identical initId, respects pins, and evicts furthest ahead before oldest behind', () => {

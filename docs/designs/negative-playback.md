@@ -91,7 +91,7 @@ Playback uses two tiers:
 
 - **Given**: DRM (`video.mediaKeys`, `setMediaKeys(nonNull)`, DOM `encrypted`, or CENC `encv`/`enca`), non-MSE progressive `<video>`, missing init segment, unsupported codec/pixel format, `VideoDecoder` error, unrecovered `webglcontextlost`, `reverse-host.html` iframe blocked, or `480p` exceeding `hardCapBytes`.
 - **When**: Speed is negative.
-- **Then**: `ReverseController` destroys/closes any failed Tier 1 session (removing the overlay `<canvas>` so no frozen black box remains), hands current `playhead` to `SeekFallback`, pauses/mutes native `<video>`, steps backward gated on `seeked` (1500 ms watchdog), uses `fastSeek()` when `speed <= -4x` (falling back to exact `currentTime` if `fastSeek` fails to move strictly backward), and stops cleanly at `00:00`.
+- **Then**: `ReverseController` destroys/closes any failed Tier 1 session (removing the overlay `<canvas>` so no frozen black box remains and closing its top-level `AudioContext`), hands current `playhead` to `SeekFallback`, pauses/mutes native `<video>`, steps backward gated on `seeked` (2000 ms watchdog), uses `fastSeek()` when `speed <= -4x` (falling back to exact `currentTime` if `fastSeek` fails to move strictly backward), and stops cleanly at `00:00`.
 
 ### CUJ 6: Mid-Stream ABR Codec/Resolution Switch
 
@@ -156,23 +156,22 @@ src/core/action-handler.js                              - transfers mainPort <->
     - `{ channel: 'vsc-reverse', type: 'vsc-reverse-enable' }` — from `ISOLATED` bridge when `reverseEnabled` turns back `true` live.
     - `{ channel: 'vsc-reverse', type: 'vsc-reverse-request-session', requestId, sourceId }` — sent by `ReverseController`.
     - `{ channel: 'vsc-reverse', type: 'vsc-reverse-session-ready', requestId, port }` (transfers `[mainPort]`) — sent by `worker-host.js`.
-    - `{ channel: 'vsc-reverse', type: 'vsc-reverse-session-unavailable', requestId, reason }` — sent by `worker-host.js`.
-    - `{ channel: 'vsc-reverse', type: 'vsc-reverse-audio-volume', requestId, volume, muted }` — updates `GainNode` in `reverse-host.js`.
-    - `{ channel: 'vsc-reverse', type: 'vsc-reverse-resume-audio', requestId }` — triggers `audioContext.resume()` from a `MAIN`-world user gesture.
-    - `{ channel: 'vsc-reverse', type: 'vsc-reverse-destroy-session', requestId }` — tears down iframe/Worker/`AudioContext`.
-2.  **`worker-host.js` <-> `reverse-host.js` (`iframe.contentWindow.postMessage`, validated `event.source === window.parent` / `iframe.contentWindow` and `nonce`; works on `file:///` where `origin === 'null'`):**
-    - Host bootstrap (parent -> iframe, `targetOrigin: '*'` only until nonce-bound): `{ channel: 'vsc-reverse-host', type: 'init', nonce, memoryBudgetMB, audioEnabled }`.
-    - Host ready (iframe -> parent): `{ channel: 'vsc-reverse-host', type: 'ready', nonce, mainPort }` (transfers `[mainPort]`).
-    - Host control (parent -> iframe): `{ channel: 'vsc-reverse-host', type: 'volume', nonce, volume, muted }`, `{ channel: 'vsc-reverse-host', type: 'resume-audio', nonce }`, `{ channel: 'vsc-reverse-host', type: 'close', nonce }`.
-    - Host error (iframe -> parent): `{ channel: 'vsc-reverse-host', type: 'error', nonce, reason }`.
-3.  **`reverse-host.js` <-> `gop-worker.js` via dedicated `controlPort` (bootstrap + audio lifecycle):**
-    - `{ type: 'bootstrap', mainPort, controlPort, audioPort, memoryBudgetMB, audioEnabled }` (transfers `[mainPort, controlPort, audioPort]`).
-    - Worker -> Host: `{ type: 'audio-init', sampleRate, numberOfChannels }`.
-    - Host -> Worker: `{ type: 'audio-port', audioPort }` (transfers new `[audioPort]` after `AudioContext` creation or ABR `sampleRate`/`channelCount` change), `{ type: 'audio-state', state: 'running'|'suspended'|'closed'|'failed' }`.
+    - `{ channel: 'vsc-reverse', type: 'vsc-reverse-session-unavailable', requestId, reason, detail? }` — sent by `worker-host.js` (including `'evicted'` when a second video claims the frame's single Worker).
+    - `{ channel: 'vsc-reverse', type: 'vsc-reverse-destroy-session', requestId }` — tears down iframe/Worker.
+2.  **`worker-host.js` <-> `reverse-host.js` (`iframe.contentWindow.postMessage`, validated `event.source`, extension `origin` when available, and `crypto.randomUUID()` `nonce`):**
+    - Host bootstrap (parent -> iframe, `targetOrigin: extOrigin`): `{ channel: 'vsc-reverse-host', type: 'init', nonce, memoryBudgetMB, audioEnabled }`.
+    - Host ready (iframe -> parent): `{ channel: 'vsc-reverse-host', type: 'ready', nonce, mainPort }` (transfers `[mainPort]`; late ports received after teardown are immediately closed).
+    - Host control (parent -> iframe): `{ channel: 'vsc-reverse-host', type: 'close', nonce }`.
+    - Host error (iframe -> parent): `{ channel: 'vsc-reverse-host', type: 'error', nonce, reason, detail }`.
+3.  **`reverse-host.js` <-> `gop-worker.js` via dedicated `controlPort`:**
+    - `{ type: 'bootstrap', mainPort, controlPort, audioPort: null, memoryBudgetMB, audioEnabled }` (live runtime uses top-level `AudioContext` in `ReverseController`; `attachAudioPort()` remains available for legacy worklet tests).
 4.  **`ReverseController` / `mse-tap-main` <-> `gop-worker.js` via `mainPort` (`ReverseController` is the sole `mainPort.onmessage` owner; `mse-tap-main.js` is send-only):**
-    - Inbound (tap -> worker):
+    - Inbound (tap / controller -> worker):
       - `{ type: 'register-track', sourceId, trackId, kind: 'video'|'audio', mimeType }`
-      - `{ type: 'append', sourceId, trackId, mimeType, mode: 'segments'|'sequence', timestampOffset, seq, initChanged, bytes: ArrayBuffer }` (transfer `[bytes]`)
+      - `{ type: 'append', sourceId, trackId, kind, mimeType, mode: 'segments'|'sequence', timestampOffset, seq, initChanged, bytes: ArrayBuffer }` (forwarded only after native `appendBuffer()` succeeds; transfers `[bytes]`)
+      - `{ type: 'change-type', sourceId, trackId, kind, mimeType }` (from `SourceBuffer.prototype.changeType` hook)
+      - `{ type: 'audio-anchor', epoch, mediaTimeSec, contextTime, effectiveRate, starved }` (throttled ~60 ms from top-level `AudioContext` schedule table)
+      - `{ type: 'history-exhausted' }`, `{ type: 'set-audio-enabled', enabled }`
       - `{ type: 'sb-abort', sourceId, trackId, kind }`
       - `{ type: 'sb-remove', sourceId, trackId, kind, start, end }`
       - `{ type: 'track-removed', sourceId, trackId, kind }`
@@ -502,15 +501,15 @@ WebGL2 GLSL ES 3.00 renderer (`NV12`, `I420`, `RGBA` fallback; BT.601/709/2020-n
 
 #### 24. `src/reverse/gop-worker.js` (Create)
 
-Dedicated Worker combining `SegmentStore`, `Demuxer`, `VideoDecoder` (`generation` guard, `decodeQueueSize <= 8`, serialized downscale copy queue, `try/catch/finally` `frame.close()`, keyframe-only mode at `<= -4x`, hidden-tab 5s decoder close), double-buffered Ping-Pong `slotA`/`slotB`, B-frame PTS sort, ABR reconfigure, `YuvRenderer` on `OffscreenCanvas`, `AudioDecoder` batch reversal (16 + 2 discarded preroll, synthetic monotonic TS, `{ format: 'f32-planar' }`), `tick`-driven pacing with audio-clock hysteresis, `need-earlier-history`, and telemetry.
+Dedicated Worker combining `SegmentStore`, `Demuxer`, `VideoDecoder` (`generation` guard, `decodeQueueSize <= 8`, serialized downscale copy queue, `try/catch/finally` `frame.close()` including sync `copyTo()` throws, keyframe-only mode at `<= -4x`, hidden-tab 5s decoder close), double-buffered Ping-Pong `slotA`/`slotB` with deterministic content-based `gopId`, gap-aware history scan, B-frame PTS sort, ABR reconfigure, `YuvRenderer` on `OffscreenCanvas`, `AudioDecoder` batch reversal (codec-aware batch/preroll: Opus 48/10, AAC 32/3, 16-frame startup block, 3 ms raised-cosine fade ramps, dynamic `_activeAudioBatchEpoch`), `tick`-driven pacing with extrapolated audio-clock anchor, `need-earlier-history`, and telemetry.
 
 #### 25. `src/reverse/reverse-host.html`, `src/reverse/reverse-host.js`, `src/reverse/worker-host.js` (Create) & `src/entries/content-bridge.js` (Modify)
 
-Same-origin extension iframe host mounted under `document.body ?? document.documentElement` (`1x1px`, `opacity: 0.001`, `allow="autoplay"`), `event.source === window.parent && nonce` validation (safe on `file:///`), `AudioContext` + `GainNode` + `AudioWorkletNode`, `bridgeActive && reverseEnabled` gating, direct `TEARDOWN` / `pagehide` (`!event.persisted`) cleanup, max 1 active Worker per frame, 1500 ms `iframe-blocked` fallback.
+Same-origin extension iframe host mounted under `document.body ?? document.documentElement` (`1x1px`, `opacity: 0.001`, `allow="autoplay"`), `extOrigin` + `crypto.randomUUID()` `nonce` validation, `bridgeActive && reverseEnabled` gating (early kill-switch on `about:` and disabled sites), direct `TEARDOWN` / `pagehide` (`!event.persisted`) cleanup, max 1 active Worker per frame (evicted sessions notified cleanly via `SESSION_UNAVAILABLE`), 1500 ms `iframe-blocked` fallback.
 
 #### 26. `src/reverse/reverse-controller.js` (Complete)
 
-Wire Tier 1 session handshake, fresh `<canvas>` per Worker session, `ResizeObserver` / `fullscreenchange` / layout `position: absolute` sync, `MAIN`-world `rAF` tick forwarding, `volumechange` sync, `need-earlier-history` nudge bridge (cooldown `1500 ms`, ignoring self-nudge `seeking`/`seeked`, 2-no-progress fallback), Tier 1 -> Tier 2 seamless handoff, and `getTelemetry()`.
+Wire Tier 1 session handshake (with session-ready timeout), fresh `<canvas>` per Worker session (including direct `ShadowRoot` child videos and inherited `z-index`), `ResizeObserver` / `fullscreenchange` / layout `position: absolute` sync (accounting for `clientTop`/`clientLeft`/`scrollTop`/`scrollLeft`), `MAIN`-world `rAF` tick forwarding + 60 ms `audio-anchor` sync, `volumechange` + direct `video.muted` sync, `need-earlier-history` nudge bridge (cooldown `2500 ms`, single-flight `pendingNudge`, 3-no-progress fallback gated on `readyState >= 3`), Tier 1 -> Tier 2 seamless handoff (closing top-level `AudioContext` and refreshing `__vscReverseDiag`), and `getTelemetry()`.
 
 #### 27. Milestone 2B Tests (Create)
 

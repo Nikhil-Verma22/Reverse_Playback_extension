@@ -105,6 +105,33 @@
     return true;
   }
 
+  function evictDetachedSources() {
+    let detachedCount = 0;
+    for (const s of sources.values()) {
+      if (!s.port) {
+        detachedCount += 1;
+      }
+    }
+    if (detachedCount <= 4) {
+      return;
+    }
+    for (const [id, s] of [...sources]) {
+      if (detachedCount <= 4) {
+        break;
+      }
+      if (!s.port) {
+        clearSourceBuffers(s);
+        sources.delete(id);
+        for (const [url, rec] of [...blobUrlToSource]) {
+          if (rec.sourceId === id) {
+            blobUrlToSource.delete(url);
+          }
+        }
+        detachedCount -= 1;
+      }
+    }
+  }
+
   function getOrCreateSourceId(ms) {
     let id = mediaSourceIds.get(ms);
     if (!id) {
@@ -123,6 +150,7 @@
         sawAudioInit: false,
         eos: false,
       });
+      evictDetachedSources();
     }
     return id;
   }
@@ -146,6 +174,22 @@
     state.sawAudioInit = false;
   }
 
+  function recomputeInitFlags(state) {
+    let hasV = false;
+    let hasA = false;
+    for (const entry of state.queue) {
+      if (entry.isInit) {
+        if (entry.kind === 'video') {
+          hasV = true;
+        } else if (entry.kind === 'audio') {
+          hasA = true;
+        }
+      }
+    }
+    state.sawVideoInit = hasV;
+    state.sawAudioInit = hasA;
+  }
+
   function removeTrackFromQueue(state, trackId) {
     for (let i = state.queue.length - 1; i >= 0; i--) {
       const item = state.queue[i];
@@ -160,6 +204,7 @@
     }
     state.lastInitByTrack.delete(trackId);
     state.tracks.delete(trackId);
+    recomputeInitFlags(state);
   }
 
   function postToPort(state, message, transfer) {
@@ -490,6 +535,7 @@
       if (typeof SourceBuffer.prototype.appendBuffer === 'function') {
         const origAppend = SourceBuffer.prototype.appendBuffer;
         SourceBuffer.prototype.appendBuffer = function (data) {
+          let pendingCapture = null;
           try {
             if (!disabled) {
               const meta = sourceBufferMeta.get(this);
@@ -498,41 +544,87 @@
                 if (state && !state.hasDrm) {
                   const bytes = cloneAppendBuffer(data);
                   if (bytes && bytes.byteLength > 0) {
-                    const isInit = looksLikeInitSegment(bytes);
-                    let initChanged = false;
-                    if (isInit) {
-                      const prevInit = state.lastInitByTrack.get(meta.trackId);
-                      initChanged = Boolean(prevInit && !bytesEqual(prevInit, bytes));
-                      state.lastInitByTrack.set(meta.trackId, bytes);
-                      if (meta.kind === 'video') {
-                        state.sawVideoInit = true;
-                      } else {
-                        state.sawAudioInit = true;
-                      }
-                    }
-                    sendOrQueue(state, {
-                      type: 'append',
-                      sourceId: meta.sourceId,
-                      trackId: meta.trackId,
-                      kind: meta.kind,
-                      mimeType: meta.mimeType,
+                    pendingCapture = {
+                      meta,
+                      state,
+                      bytes,
                       mode: this.mode || 'segments',
                       timestampOffset: Number.isFinite(this.timestampOffset)
                         ? this.timestampOffset
                         : 0,
-                      seq: nextSeq++,
-                      isInit,
-                      initChanged,
-                      bytes,
-                    });
+                    };
                   }
                 }
               }
             }
           } catch {
-            // Never swallow or break YouTube's appendBuffer() call.
+            pendingCapture = null;
           }
-          return origAppend.apply(this, arguments);
+          const result = origAppend.apply(this, arguments);
+          if (pendingCapture) {
+            try {
+              const { meta, state, bytes, mode, timestampOffset } = pendingCapture;
+              const isInit = looksLikeInitSegment(bytes);
+              let initChanged = false;
+              if (isInit) {
+                const prevInit = state.lastInitByTrack.get(meta.trackId);
+                initChanged = Boolean(prevInit && !bytesEqual(prevInit, bytes));
+                state.lastInitByTrack.set(meta.trackId, bytes);
+                if (meta.kind === 'video') {
+                  state.sawVideoInit = true;
+                } else {
+                  state.sawAudioInit = true;
+                }
+              }
+              sendOrQueue(state, {
+                type: 'append',
+                sourceId: meta.sourceId,
+                trackId: meta.trackId,
+                kind: meta.kind,
+                mimeType: meta.mimeType,
+                mode,
+                timestampOffset,
+                seq: nextSeq++,
+                isInit,
+                initChanged,
+                bytes,
+              });
+            } catch {
+              // Never swallow or break YouTube's appendBuffer() return semantics.
+            }
+          }
+          return result;
+        };
+      }
+
+      if (typeof SourceBuffer.prototype.changeType === 'function') {
+        const origChangeType = SourceBuffer.prototype.changeType;
+        SourceBuffer.prototype.changeType = function (type) {
+          const result = origChangeType.apply(this, arguments);
+          try {
+            if (!disabled && typeof type === 'string' && type) {
+              const meta = sourceBufferMeta.get(this);
+              const state = meta ? sources.get(meta.sourceId) : null;
+              if (meta && state && !state.hasDrm) {
+                meta.mimeType = type;
+                const track = state.tracks.get(meta.trackId);
+                if (track) {
+                  track.mimeType = type;
+                }
+                state.lastInitByTrack.delete(meta.trackId);
+                postToPort(state, {
+                  type: 'change-type',
+                  sourceId: meta.sourceId,
+                  trackId: meta.trackId,
+                  kind: meta.kind,
+                  mimeType: type,
+                });
+              }
+            }
+          } catch {
+            // Never interfere with SourceBuffer.changeType().
+          }
+          return result;
         };
       }
 
@@ -615,43 +707,49 @@
     attachPort: (sourceId, port) => {
       const state = sources.get(sourceId);
       if (!state || disabled || state.hasDrm) {
-        return { attached: false, hasVideoInit: false };
+        return { attached: false, hasVideoInit: false, hasAudioInit: false };
       }
       state.port = port;
 
-      // Replay registered tracks
-      for (const track of state.tracks.values()) {
-        port.postMessage({
-          type: 'register-track',
-          sourceId,
-          trackId: track.trackId,
-          kind: track.kind,
-          mimeType: track.mimeType,
-        });
-      }
-
-      // Replay cached init + recent segments send-only while keeping the ring
-      // buffer intact for subsequent -1x <-> +1x re-entries.
-      for (const entry of state.queue) {
-        const copy = entry.bytes.slice();
-        port.postMessage(
-          {
-            type: 'append',
+      try {
+        // Replay registered tracks
+        for (const track of state.tracks.values()) {
+          port.postMessage({
+            type: 'register-track',
             sourceId,
-            trackId: entry.trackId,
-            kind: entry.kind,
-            mimeType: entry.mimeType,
-            mode: entry.mode,
-            timestampOffset: entry.timestampOffset,
-            seq: entry.seq,
-            bytes: copy.buffer,
-          },
-          [copy.buffer]
-        );
-      }
+            trackId: track.trackId,
+            kind: track.kind,
+            mimeType: track.mimeType,
+          });
+        }
 
-      if (state.eos) {
-        port.postMessage({ type: 'eos', sourceId });
+        // Replay cached init + recent segments send-only while keeping the ring
+        // buffer intact for subsequent -1x <-> +1x re-entries.
+        for (const entry of state.queue) {
+          const copy = entry.bytes.slice();
+          port.postMessage(
+            {
+              type: 'append',
+              sourceId,
+              trackId: entry.trackId,
+              kind: entry.kind,
+              mimeType: entry.mimeType,
+              mode: entry.mode,
+              timestampOffset: entry.timestampOffset,
+              seq: entry.seq,
+              initChanged: Boolean(entry.initChanged),
+              bytes: copy.buffer,
+            },
+            [copy.buffer]
+          );
+        }
+
+        if (state.eos) {
+          port.postMessage({ type: 'eos', sourceId });
+        }
+      } catch {
+        state.port = null;
+        return { attached: false, hasVideoInit: false, hasAudioInit: false };
       }
 
       return {

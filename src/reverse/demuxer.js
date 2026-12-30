@@ -11,25 +11,151 @@
 
 import { Input, BufferSource, CustomSource, MP4, WEBM, EncodedPacketSink } from 'mediabunny';
 
-function hasAsciiTag(bytes, tag) {
-  const t0 = tag.charCodeAt(0);
-  const t1 = tag.charCodeAt(1);
-  const t2 = tag.charCodeAt(2);
-  const t3 = tag.charCodeAt(3);
-  for (let i = 0; i <= bytes.byteLength - 4; i++) {
-    if (bytes[i] === t0 && bytes[i + 1] === t1 && bytes[i + 2] === t2 && bytes[i + 3] === t3) {
+const ISOBMFF_CONTAINER_TYPES = new Set([
+  'moov',
+  'trak',
+  'mdia',
+  'minf',
+  'stbl',
+  'edts',
+  'dinf',
+  'udta',
+  'mvex',
+  'moof',
+  'traf',
+  'stsd',
+  'sinf',
+  'schi',
+  'encv',
+  'enca',
+]);
+
+function readFourCC(bytes, off) {
+  return String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+}
+
+function readUint32BE(bytes, off) {
+  return (
+    ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0
+  );
+}
+
+function hasMp4Encryption(bytes, start = 0, end = bytes.byteLength) {
+  let off = start;
+  while (off + 8 <= end) {
+    let size = readUint32BE(bytes, off);
+    const type = readFourCC(bytes, off + 4);
+    let headerLen = 8;
+    if (size === 1) {
+      if (off + 16 > end) {
+        break;
+      }
+      const hi = readUint32BE(bytes, off + 8);
+      const lo = readUint32BE(bytes, off + 12);
+      size = hi * 0x100000000 + lo;
+      headerLen = 16;
+    } else if (size === 0) {
+      size = end - off;
+    }
+    if (size < headerLen || off + size > end) {
+      break;
+    }
+    if (type === 'encv' || type === 'enca' || type === 'sinf') {
       return true;
     }
+    if (type === 'stsd') {
+      if (
+        off + headerLen + 8 <= off + size &&
+        hasMp4Encryption(bytes, off + headerLen + 8, off + size)
+      ) {
+        return true;
+      }
+    } else if (ISOBMFF_CONTAINER_TYPES.has(type)) {
+      if (hasMp4Encryption(bytes, off + headerLen, off + size)) {
+        return true;
+      }
+    }
+    off += size;
   }
   return false;
 }
 
-function hasWebmEncryption(bytes) {
-  // EBML ContentEncryption element ID: 0x50 0x35
-  for (let i = 0; i <= bytes.byteLength - 2; i++) {
-    if (bytes[i] === 0x50 && bytes[i + 1] === 0x35) {
+function readEbmlId(bytes, off, end) {
+  if (off >= end) {
+    return null;
+  }
+  const first = bytes[off];
+  let len = 1;
+  let mask = 0x80;
+  while (len <= 4 && (first & mask) === 0) {
+    len += 1;
+    mask >>= 1;
+  }
+  if (len > 4 || off + len > end) {
+    return null;
+  }
+  let id = 0;
+  for (let i = 0; i < len; i++) {
+    id = id * 256 + bytes[off + i];
+  }
+  return { id, len };
+}
+
+function readEbmlSize(bytes, off, end) {
+  if (off >= end) {
+    return null;
+  }
+  const first = bytes[off];
+  let len = 1;
+  let mask = 0x80;
+  while (len <= 8 && (first & mask) === 0) {
+    len += 1;
+    mask >>= 1;
+  }
+  if (len > 8 || off + len > end) {
+    return null;
+  }
+  let value = first & (mask - 1);
+  let allOnes = value === mask - 1;
+  for (let i = 1; i < len; i++) {
+    value = value * 256 + bytes[off + i];
+    if (bytes[off + i] !== 0xff) {
+      allOnes = false;
+    }
+  }
+  return { value: allOnes ? -1 : value, len };
+}
+
+// EBML master containers leading to ContentEncryption (0x5035):
+// Segment (0x18538067), Tracks (0x1654AE6B), TrackEntry (0xAE),
+// ContentEncodings (0x6D80), ContentEncoding (0x6240)
+const WEBM_DRM_CONTAINERS = new Set([0x18538067, 0x1654ae6b, 0xae, 0x6d80, 0x6240]);
+
+function hasWebmEncryption(bytes, start = 0, end = bytes.byteLength) {
+  let off = start;
+  while (off < end) {
+    const idInfo = readEbmlId(bytes, off, end);
+    if (!idInfo) {
+      break;
+    }
+    const sizeInfo = readEbmlSize(bytes, off + idInfo.len, end);
+    if (!sizeInfo) {
+      break;
+    }
+    const dataStart = off + idInfo.len + sizeInfo.len;
+    const dataEnd = sizeInfo.value < 0 ? end : Math.min(end, dataStart + sizeInfo.value);
+    if (idInfo.id === 0x5035) {
       return true;
     }
+    if (WEBM_DRM_CONTAINERS.has(idInfo.id)) {
+      if (hasWebmEncryption(bytes, dataStart, dataEnd)) {
+        return true;
+      }
+    }
+    if (sizeInfo.value < 0 || dataEnd <= off) {
+      break;
+    }
+    off = dataEnd;
   }
   return false;
 }
@@ -75,7 +201,7 @@ export class Demuxer {
     }
 
     if (format === 'mp4') {
-      if (hasAsciiTag(bytes, 'encv') || hasAsciiTag(bytes, 'enca') || hasAsciiTag(bytes, 'sinf')) {
+      if (hasMp4Encryption(bytes)) {
         return { ok: false, reason: 'drm' };
       }
     } else if (hasWebmEncryption(bytes)) {
@@ -287,6 +413,11 @@ export class Demuxer {
               });
             }
             if (rawAudio.length > 0) {
+              const fallbackDurUs = /opus/i.test(initEntry.audioConfig?.codec || '')
+                ? 20000
+                : initEntry.audioConfig?.sampleRate
+                  ? Math.round((1024 / initEntry.audioConfig.sampleRate) * 1e6)
+                  : 21333;
               embeddedAudioChunks = [];
               for (let i = 0; i < rawAudio.length; i++) {
                 const p = rawAudio[i];
@@ -301,9 +432,9 @@ export class Demuxer {
                       Math.round(rawAudio[i + 1].timestampSec * 1e6) -
                         Math.round(p.timestampSec * 1e6)
                     );
-                    durUs = delta > 0 ? delta : 21333;
+                    durUs = delta > 0 ? delta : fallbackDurUs;
                   } else {
-                    durUs = 21333;
+                    durUs = fallbackDurUs;
                   }
                 }
                 embeddedAudioChunks.push({
@@ -346,7 +477,6 @@ export class Demuxer {
   buildGops(chunks) {
     const gops = [];
     let current = null;
-    let nextGopId = 1;
 
     for (const chunk of chunks) {
       if (chunk.type === 'key' || (current && chunk.initId !== current.initId)) {
@@ -362,7 +492,7 @@ export class Demuxer {
           gops.push(current);
         }
         current = {
-          gopId: `gop-${nextGopId++}`,
+          gopId: `${chunk.initId}:${chunk.segSeq}:${chunk.timestampUs}`,
           initId: chunk.initId,
           segSeqs: new Set([chunk.segSeq]),
           startPtsUs: chunk.timestampUs,

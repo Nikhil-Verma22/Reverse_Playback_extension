@@ -59,6 +59,11 @@ function init() {
     // without crossing into page context. Fail closed instead: supporting media
     // in these rare frames is less important than honoring disabled-site rules.
     if (location.protocol === 'about:') {
+      try {
+        window.postMessage({ channel: 'vsc-reverse', type: 'vsc-reverse-disable' }, '*');
+      } catch {
+        // ignore
+      }
       docEl.addEventListener('VSC_REQUEST_SETTINGS', dispatchAbort, { once: true });
       return;
     }
@@ -86,9 +91,16 @@ function init() {
       .then(
         (snapshot) => {
           stored = earlyChanges.reduce(applyChanges, snapshot);
+          const earlySettings = resolveRuntimeSettings(stored, location.href, [
+            ...(location.ancestorOrigins ?? []),
+          ]);
+          if (!earlySettings || !earlySettings.reverseEnabled) {
+            workerHost.sendKillSwitch(true);
+          }
         },
         (error) => {
           console.error('[VSC] Initial settings load failed:', error);
+          workerHost.sendKillSwitch(true);
         }
       )
       .finally(() => {

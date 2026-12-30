@@ -34,12 +34,19 @@ export const REVERSE_DEFAULTS = Object.freeze({
   maxDecodeQueueSize: 8,
   hiddenDecoderCloseMs: 5000,
   reverseAudioBatchFrames: 16,
+  audioBatchFramesOpus: 48,
+  audioBatchFramesAac: 32,
   audioPrerollFrames: 2,
+  audioPrerollFramesOpus: 10,
+  audioPrerollFramesAac: 3,
+  audioFadeSamplesMs: 3,
   audioAnchorIntervalFrames: 2048,
   audioClockStaleMs: 250,
   iframeReadyTimeoutMs: 1500,
   webglRestoreTimeoutMs: 1000,
   maxSourceUrlMappings: 16,
+  maxDetachedSources: 4,
+  maxPendingTrackBytes: 16 * 1024 * 1024,
 });
 
 export const REVERSE_MODES = Object.freeze({

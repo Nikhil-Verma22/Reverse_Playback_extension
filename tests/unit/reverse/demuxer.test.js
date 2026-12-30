@@ -124,7 +124,22 @@ describe('Demuxer (mediabunny@1.66.8)', () => {
   it('rejects CENC encrypted init segments with reason drm', async () => {
     const demuxer = new Demuxer();
     const encInit = new Uint8Array([
-      0x00, 0x00, 0x00, 0x10, 0x6d, 0x6f, 0x6f, 0x76, 0x65, 0x6e, 0x63, 0x76, 0, 0, 0, 0,
+      0x00,
+      0x00,
+      0x00,
+      0x10,
+      0x6d,
+      0x6f,
+      0x6f,
+      0x76, // moov (16B)
+      0x00,
+      0x00,
+      0x00,
+      0x08,
+      0x65,
+      0x6e,
+      0x63,
+      0x76, // encv (8B)
     ]);
     const res = await demuxer.parseInit({
       initId: 'enc-1',
@@ -133,6 +148,46 @@ describe('Demuxer (mediabunny@1.66.8)', () => {
       bytes: encInit,
     });
     expect(res).toEqual({ ok: false, reason: 'drm' });
+  });
+
+  it('uses deterministic content-based gopId stable across prepending earlier history', () => {
+    const demuxer = new Demuxer();
+    const lateChunk = {
+      type: 'key',
+      timestampUs: 2000000,
+      durationUs: 33333,
+      data: new Uint8Array(1),
+      initId: 'init-1',
+      segSeq: 2,
+    };
+    const earlyChunk = {
+      type: 'key',
+      timestampUs: 0,
+      durationUs: 33333,
+      data: new Uint8Array(1),
+      initId: 'init-1',
+      segSeq: 1,
+    };
+    const before = demuxer.buildGops([lateChunk]);
+    const after = demuxer.buildGops([earlyChunk, lateChunk]);
+    expect(after).toHaveLength(2);
+    expect(after[1].gopId).toBe(before[0].gopId);
+  });
+
+  it('does not false-positive DRM on WebM metadata containing ASCII P5 (0x50 0x35)', async () => {
+    const demuxer = new Demuxer();
+    const initBytes = new Uint8Array(readFixture('sample-vp9-init.webm'));
+    // Append harmless trailing Info-like bytes containing 0x50 0x35 outside ContentEncryption
+    const withP5 = new Uint8Array(initBytes.length + 5);
+    withP5.set(initBytes, 0);
+    withP5.set([0x44, 0x87, 0x82, 0x50, 0x35], initBytes.length); // harmless metadata element carrying "P5"
+    const res = await demuxer.parseInit({
+      initId: 'vp9-p5-check',
+      format: 'webm',
+      kind: 'video',
+      bytes: withP5,
+    });
+    expect(res.ok).toBe(true);
   });
 
   it('returns graceful error on malformed media segment', async () => {

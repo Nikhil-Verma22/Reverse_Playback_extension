@@ -432,7 +432,7 @@ describe('Live YouTube/Brave Regression Suite (Bugs 1-5)', () => {
         initId: 'init-1',
         segSeqs: [],
         startPtsUs: 1000000,
-        endPtsUs: 1033333,
+        endPtsUs: 2000000,
         chunks: [
           {
             type: 'key',
@@ -616,7 +616,17 @@ describe('Live YouTube/Brave Regression Suite (Bugs 1-5)', () => {
     }
 
     const origAudioCtx = window.AudioContext;
+    const origTap = window.__vscMseTap;
+    const origVideoDecoder = window.VideoDecoder;
+    const origOffscreen = window.OffscreenCanvas;
     window.AudioContext = FakeAudioContext;
+    window.VideoDecoder = class {};
+    window.OffscreenCanvas = class {};
+    window.__vscMseTap = {
+      isDisabled: () => false,
+      hasDrm: () => false,
+      getSourceIdForVideo: () => 'ms-1',
+    };
     try {
       const config = window.VSC.videoSpeedConfig;
       await config.load();
@@ -687,6 +697,9 @@ describe('Live YouTube/Brave Regression Suite (Bugs 1-5)', () => {
       rc.deactivate();
     } finally {
       window.AudioContext = origAudioCtx;
+      window.__vscMseTap = origTap;
+      window.VideoDecoder = origVideoDecoder;
+      window.OffscreenCanvas = origOffscreen;
     }
   });
 

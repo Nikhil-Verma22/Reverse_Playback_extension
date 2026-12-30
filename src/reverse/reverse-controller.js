@@ -73,6 +73,11 @@ export class ReverseController {
     this._gainNode = null;
     this._audioEpoch = 0;
     this._audioSources = new Set();
+    this._audioSchedule = [];
+    this._awaitingAudioFlush = false;
+    this._fadeNextAudioBlock = true;
+    this._lastAudioAnchorSentAt = 0;
+    this._writingMuted = false;
     this._nextAudioPlayTime = 0;
     this.audioTrackCaptured = false;
     this.audioCodec = null;
@@ -82,6 +87,7 @@ export class ReverseController {
 
     // Tier 1 state
     this.sessionRequestId = null;
+    this._sessionReadyTimer = null;
     this.sourceId = null;
     this.mainPort = null;
     this.overlayCanvas = null;
@@ -101,9 +107,19 @@ export class ReverseController {
     this._volumeChangeHandler = null;
     this._fullscreenHandler = null;
     this._resizeHandler = null;
+    this._visibilityAttached = false;
     this._visibilityHandler = () => this._onVisibilityChange();
 
     this._destroyed = false;
+  }
+
+  _writeNativeMuted(muted) {
+    this._writingMuted = true;
+    try {
+      this.video.muted = Boolean(muted);
+    } finally {
+      this._writingMuted = false;
+    }
   }
 
   /**
@@ -115,6 +131,7 @@ export class ReverseController {
       return;
     }
 
+    const prevSpeed = this.speed;
     const enteringFromInactive = this.mode === REVERSE_MODES.INACTIVE;
     if (enteringFromInactive) {
       this.playheadSec = Number.isFinite(this.video.currentTime)
@@ -149,12 +166,15 @@ export class ReverseController {
     // hotkey/click handler so Chrome and Brave autoplay policies unlock audio.
     if (this._wantsReverseAudio(targetSpeed)) {
       this._ensureTopLevelAudio();
+      if (!enteringFromInactive && Math.abs(Math.abs(targetSpeed) - Math.abs(prevSpeed)) > 0.001) {
+        this._flushTopLevelAudio();
+      }
     } else {
       this._flushTopLevelAudio();
     }
 
     // Leaving zero-stop or entering negative playback: ensure muted & paused natively.
-    this.video.muted = true;
+    this._writeNativeMuted(true);
     this.video.pause?.();
     this.uiSync?.attach();
     this.uiSync?.sync(this.playheadSec, !this.userPaused, true);
@@ -192,6 +212,9 @@ export class ReverseController {
       return;
     }
 
+    if (this.mainPort || this.sessionRequestId) {
+      this._teardownTier1Session();
+    }
     this.userPaused = false;
     this._startPreferredTier(targetSpeed);
     this._syncBadge();
@@ -215,13 +238,14 @@ export class ReverseController {
     this.uiSync?.restore();
     this._detachVisibilityListener();
 
-    this.video.muted = wasMuted;
+    this._writeNativeMuted(wasMuted);
     this.mode = REVERSE_MODES.INACTIVE;
     this.speed = 1.0;
     this.userPaused = false;
     this.buffering = false;
     this.qualitySwitching = false;
     this.pendingNudge = false;
+    this._awaitingAudioFlush = false;
     this._updateDiag();
 
     return { resumePos, wasPlaying };
@@ -235,6 +259,23 @@ export class ReverseController {
       return;
     }
     if (this.mode === REVERSE_MODES.AT_START || this.mode === REVERSE_MODES.ZERO_STOP) {
+      return;
+    }
+
+    if (this.mode === REVERSE_MODES.TIER1_STARTING) {
+      this.userPaused = !this.userPaused;
+      if (this.userPaused) {
+        this._flushTopLevelAudio();
+        this.mainPort?.postMessage({ type: 'pause' });
+      } else {
+        if (this._wantsReverseAudio(this.speed)) {
+          this._ensureTopLevelAudio();
+        }
+        this.mainPort?.postMessage({ type: 'resume' });
+      }
+      this.uiSync?.sync(this.playheadSec, !this.userPaused, true);
+      this._syncBadge();
+      this._updateDiag();
       return;
     }
 
@@ -340,6 +381,7 @@ export class ReverseController {
     ) {
       this._clearNudgeState();
       this._flushTopLevelAudio();
+      this._awaitingAudioFlush = true;
       this.mainPort?.postMessage({ type: 'seek', timeSec: clamped });
       this._syncVideoCurrentTime(clamped);
       this.uiSync?.sync(clamped, !this.userPaused && clamped > 0, true);
@@ -354,6 +396,9 @@ export class ReverseController {
     }
 
     if (this.mode === REVERSE_MODES.AT_START && clamped > 0 && this.speed < 0) {
+      if (this.mainPort || this.sessionRequestId) {
+        this._teardownTier1Session();
+      }
       this.userPaused = false;
       this._startPreferredTier(this.speed);
       this._syncBadge();
@@ -579,6 +624,7 @@ export class ReverseController {
       this._audioEpoch = nextEpoch;
     }
     for (const src of this._audioSources) {
+      src.onended = null;
       try {
         src.stop();
         src.disconnect();
@@ -587,7 +633,9 @@ export class ReverseController {
       }
     }
     this._audioSources.clear();
+    this._audioSchedule = [];
     this._nextAudioPlayTime = 0;
+    this._fadeNextAudioBlock = true;
   }
 
   _closeTopLevelAudio() {
@@ -606,6 +654,30 @@ export class ReverseController {
     }
   }
 
+  _getCurrentAudioAnchor() {
+    const ctx = this._audioCtx;
+    if (!ctx || ctx.state !== 'running' || this._audioSchedule.length === 0) {
+      return null;
+    }
+    const t = ctx.currentTime;
+    while (this._audioSchedule.length > 0 && this._audioSchedule[0].endCtxTime < t - 0.05) {
+      this._audioSchedule.shift();
+    }
+    const entry = this._audioSchedule.find((e) => t >= e.startCtxTime && t <= e.endCtxTime);
+    if (!entry) {
+      return null;
+    }
+    const elapsedCtx = t - entry.startCtxTime;
+    const mediaSec = entry.endMediaTimeUs / 1e6 - elapsedCtx * entry.rate;
+    return {
+      epoch: entry.epoch,
+      mediaTimeSec: Math.max(0, mediaSec),
+      contextTime: t,
+      effectiveRate: -entry.rate,
+      starved: false,
+    };
+  }
+
   _scheduleAudioBlock(msg) {
     if (
       !this._wantsReverseAudio(this.speed) ||
@@ -616,17 +688,29 @@ export class ReverseController {
     ) {
       return;
     }
+    if (this._awaitingAudioFlush) {
+      return;
+    }
     if (msg.epoch < this._audioEpoch) {
       return;
     }
     if (msg.epoch > this._audioEpoch) {
       this._flushTopLevelAudio(msg.epoch);
     }
-    // Discard stale blocks already behind (higher PTS than) the active reverse playhead.
-    // Upcoming audio lookahead blocks lie BELOW playheadSec (e.g. up to audioBlockAheadSec).
+    const scaledAheadSec = Math.max(
+      REVERSE_DEFAULTS.audioBlockAheadSec,
+      0.9 * Math.abs(this.speed)
+    );
+    // Discard stale blocks outside the active reverse playhead window (both ahead and behind).
     if (
       Number.isFinite(msg.startMediaTimeUs) &&
       msg.startMediaTimeUs / 1e6 > this.playheadSec + 0.5
+    ) {
+      return;
+    }
+    if (
+      Number.isFinite(msg.endMediaTimeUs) &&
+      msg.endMediaTimeUs / 1e6 < this.playheadSec - scaledAheadSec - 0.5
     ) {
       return;
     }
@@ -641,18 +725,32 @@ export class ReverseController {
     }
     if (ctx.state === 'suspended') {
       ctx.resume?.().catch?.(() => {});
+      return;
     }
 
     try {
       const chCount = msg.numberOfChannels;
       const frameCount = msg.numberOfFrames;
       const buf = ctx.createBuffer(chCount, frameCount, msg.sampleRate);
+      const fadeSamples = this._fadeNextAudioBlock
+        ? Math.min(Math.round((msg.sampleRate * 3) / 1000), Math.floor(frameCount / 2))
+        : 0;
       for (let ch = 0; ch < chCount; ch++) {
         const srcData = msg.channels[ch];
         if (srcData instanceof Float32Array) {
-          buf.copyToChannel(srcData, ch);
+          if (fadeSamples > 0) {
+            const copy = new Float32Array(srcData);
+            for (let i = 0; i < fadeSamples; i++) {
+              copy[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeSamples));
+            }
+            buf.copyToChannel(copy, ch);
+          } else {
+            buf.copyToChannel(srcData, ch);
+          }
         }
       }
+      this._fadeNextAudioBlock = false;
+
       const node = ctx.createBufferSource();
       node.buffer = buf;
       const absRate = Math.max(0.25, Math.min(2.0, Math.abs(this.speed)));
@@ -661,8 +759,19 @@ export class ReverseController {
       }
       node.connect(gain);
       const startAt = Math.max(ctx.currentTime + 0.015, this._nextAudioPlayTime);
+      const wallDur = buf.duration / absRate;
       node.start(startAt);
-      this._nextAudioPlayTime = startAt + buf.duration / absRate;
+      this._nextAudioPlayTime = startAt + wallDur;
+      if (Number.isFinite(msg.endMediaTimeUs)) {
+        this._audioSchedule.push({
+          epoch: msg.epoch,
+          startCtxTime: startAt,
+          endCtxTime: startAt + wallDur,
+          startMediaTimeUs: msg.startMediaTimeUs ?? msg.endMediaTimeUs - buf.duration * 1e6,
+          endMediaTimeUs: msg.endMediaTimeUs,
+          rate: absRate,
+        });
+      }
       this._audioSources.add(node);
       this.playedAudioBlocks += 1;
       node.onended = () => {
@@ -693,7 +802,7 @@ export class ReverseController {
   _enterQualitySwitchPause() {
     this.qualitySwitching = true;
     this.buffering = true;
-    this._clearNudgeState();
+    this._clearNudgeState(true);
     this._flushTopLevelAudio();
     this._stopTier1Loop();
     this.mainPort?.postMessage({ type: 'pause-for-switch' });
@@ -715,21 +824,22 @@ export class ReverseController {
         return;
       }
       this.qualitySwitching = false;
+      this.buffering = false;
       this.mainPort.postMessage({ type: 'resume-after-switch' });
       this._startTier1Raf();
       this._syncBadge();
       this._updateDiag();
     };
-    if ((this.video.readyState ?? 4) >= 3) {
-      return;
+    if ((this.video.readyState ?? 4) < 3) {
+      const onCanPlay = () => {
+        if ((this.video.readyState ?? 0) >= 3) {
+          finish();
+        }
+      };
+      this._switchCanPlayHandler = onCanPlay;
+      this.video.addEventListener?.('canplay', onCanPlay);
     }
-    const onCanPlay = () => {
-      if ((this.video.readyState ?? 0) >= 3) {
-        finish();
-      }
-    };
-    this._switchCanPlayHandler = onCanPlay;
-    this.video.addEventListener?.('canplay', onCanPlay);
+    // Always arm timeout even when readyState >= 3 so rejected init appends never freeze qs=true.
     this._switchResumeTimer = setTimeout(finish, REVERSE_DEFAULTS.qualitySwitchResumeTimeoutMs);
   }
 
@@ -784,6 +894,22 @@ export class ReverseController {
     const reqId = `vsc-rev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.sessionRequestId = reqId;
 
+    if (this._sessionReadyTimer !== null) {
+      clearTimeout(this._sessionReadyTimer);
+    }
+    this._sessionReadyTimer = setTimeout(() => {
+      this._sessionReadyTimer = null;
+      if (
+        !this._destroyed &&
+        this.mode === REVERSE_MODES.TIER1_STARTING &&
+        this.sessionRequestId === reqId &&
+        !this.mainPort
+      ) {
+        this._teardownTier1Session();
+        this._enterTier2(this.speed, FALLBACK_REASONS.WORKER_UNAVAILABLE);
+      }
+    }, REVERSE_DEFAULTS.iframeReadyTimeoutMs * 2);
+
     if (this._windowMessageHandler) {
       window.removeEventListener('message', this._windowMessageHandler);
     }
@@ -800,8 +926,16 @@ export class ReverseController {
         return;
       }
       if (data.type === BRIDGE_MESSAGE_TYPES.SESSION_READY && data.port) {
+        if (this._sessionReadyTimer !== null) {
+          clearTimeout(this._sessionReadyTimer);
+          this._sessionReadyTimer = null;
+        }
         this._onTier1PortReady(data.port);
       } else if (data.type === BRIDGE_MESSAGE_TYPES.SESSION_UNAVAILABLE) {
+        if (this._sessionReadyTimer !== null) {
+          clearTimeout(this._sessionReadyTimer);
+          this._sessionReadyTimer = null;
+        }
         this._teardownTier1Session();
         this._enterTier2(this.speed, data.reason || FALLBACK_REASONS.WORKER_UNAVAILABLE);
       }
@@ -884,7 +1018,9 @@ export class ReverseController {
     this._syncTopLevelAudioGain();
 
     this._attachOverlayObservers();
-    this._startTier1Raf();
+    if (!document.hidden) {
+      this._startTier1Raf();
+    }
     this._updateDiag();
   }
 
@@ -904,6 +1040,9 @@ export class ReverseController {
         if (this.mode === REVERSE_MODES.TIER1_STARTING) {
           this.mode = this.userPaused ? REVERSE_MODES.TIER1_PAUSED : REVERSE_MODES.TIER1_PLAYING;
         }
+        if (!this.userPaused && !document.hidden && this.rafId === null) {
+          this._startTier1Raf();
+        }
         this.uiSync?.sync(this.playheadSec, !this.userPaused, true);
         this._syncBadge();
         this._updateDiag();
@@ -912,7 +1051,7 @@ export class ReverseController {
       case 'quality-switch-start':
         this.qualitySwitching = true;
         this.buffering = true;
-        this._clearNudgeState();
+        this._clearNudgeState(true);
         this._flushTopLevelAudio();
         this._stopTier1Loop();
         this._syncBadge();
@@ -929,7 +1068,9 @@ export class ReverseController {
         }
         if (!this.userPaused && this.mode !== REVERSE_MODES.AT_START) {
           this.mode = REVERSE_MODES.TIER1_PLAYING;
-          this._startTier1Raf();
+          if (!document.hidden) {
+            this._startTier1Raf();
+          }
         }
         this.uiSync?.sync(this.playheadSec, !this.userPaused, true);
         this._syncBadge();
@@ -950,6 +1091,7 @@ export class ReverseController {
       }
 
       case 'audio-flush':
+        this._awaitingAudioFlush = false;
         this._flushTopLevelAudio(msg.epoch);
         break;
 
@@ -994,7 +1136,7 @@ export class ReverseController {
             Number.isFinite(msg.stats.bufferEarliest) &&
             msg.stats.bufferEarliest < this.lastEarliestBufferedSec - 0.1
           ) {
-            this._clearNudgeState();
+            this._clearNudgeState(false);
           }
           this._updateDiag();
         }
@@ -1004,21 +1146,24 @@ export class ReverseController {
         this._handleNeedEarlierHistory(msg.targetTimeSec, msg.earliestBufferedSec);
         break;
 
-      case 'reach-start':
-        this.playheadSec = 0;
+      case 'reach-start': {
+        const stopPts = Number.isFinite(msg.ptsSec) ? Math.max(0, msg.ptsSec) : 0;
+        this.playheadSec = stopPts;
         this.mode = REVERSE_MODES.AT_START;
         this.userPaused = true;
         this.buffering = false;
+        this._clearNudgeState(true);
         this._flushTopLevelAudio();
         if (this.tier1Stats) {
-          this.tier1Stats.ptsSec = 0;
+          this.tier1Stats.ptsSec = stopPts;
         }
         this._stopTier1Loop();
-        this._syncVideoCurrentTime(0);
-        this.uiSync?.sync(0, false, true);
+        this._syncVideoCurrentTime(stopPts);
+        this.uiSync?.sync(stopPts, false, true);
         this._syncBadge();
         this._updateDiag();
         break;
+      }
 
       case 'fallback': {
         const pts = Number.isFinite(msg.ptsSec) ? msg.ptsSec : this.playheadSec;
@@ -1031,6 +1176,21 @@ export class ReverseController {
     }
   }
 
+  _getSeekableStartSec() {
+    try {
+      const sk = this.video.seekable;
+      if (sk && sk.length > 0) {
+        const s = sk.start(0);
+        if (Number.isFinite(s) && s >= 0) {
+          return s;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 0;
+  }
+
   _handleNeedEarlierHistory(targetTimeSec, earliestBufferedSec) {
     if (
       this.qualitySwitching ||
@@ -1039,6 +1199,12 @@ export class ReverseController {
       return;
     }
     if (!Number.isFinite(earliestBufferedSec) || earliestBufferedSec <= 0.1) {
+      return;
+    }
+
+    const seekableStart = this._getSeekableStartSec();
+    if (earliestBufferedSec <= seekableStart + 0.15) {
+      this.mainPort?.postMessage({ type: 'history-exhausted' });
       return;
     }
 
@@ -1055,7 +1221,7 @@ export class ReverseController {
 
     if (earliestBufferedSec < this.lastEarliestBufferedSec - 0.1) {
       this.noProgressNudges = 0;
-    } else if (this.lastEarliestBufferedSec !== Infinity) {
+    } else if (this.lastEarliestBufferedSec !== Infinity && (this.video.readyState ?? 4) >= 3) {
       this.noProgressNudges += 1;
     }
 
@@ -1069,21 +1235,27 @@ export class ReverseController {
 
     this.lastEarliestBufferedSec = earliestBufferedSec;
     this.lastNudgeAt = now;
-    this.pendingNudge = true;
 
     const nudgeTo = Math.max(
-      0,
+      seekableStart,
       Number.isFinite(targetTimeSec)
         ? targetTimeSec
         : earliestBufferedSec - REVERSE_DEFAULTS.nudgeStepSec
     );
+
+    if (Math.abs((this.video.currentTime ?? 0) - nudgeTo) < 0.01) {
+      this.pendingNudge = false;
+      this._updateDiag();
+      return;
+    }
+
+    this.pendingNudge = true;
 
     const onSeekSettled = () => {
       if (this._nudgeSeekHandler) {
         this.video.removeEventListener?.('seeked', this._nudgeSeekHandler);
         this._nudgeSeekHandler = null;
       }
-      // Keep pendingNudge cleared only after seeked settles AND cooldown guards rapid re-nudges.
       if (this.nudgeTimeoutTimer !== null) {
         clearTimeout(this.nudgeTimeoutTimer);
         this.nudgeTimeoutTimer = null;
@@ -1097,7 +1269,7 @@ export class ReverseController {
     try {
       this.video.currentTime = nudgeTo;
     } catch {
-      this._clearNudgeState();
+      this._clearNudgeState(false);
       return;
     }
 
@@ -1114,8 +1286,6 @@ export class ReverseController {
         this._nudgeSeekHandler = null;
       }
       this.pendingNudge = false;
-      // Only penalize no-progress when the video isn't actively starved on the network;
-      // slow downloads recover automatically once segments arrive in SegmentStore.
       if ((this.video.readyState ?? 4) >= 3) {
         this.noProgressNudges += 1;
         if (this.noProgressNudges >= REVERSE_DEFAULTS.maxNoProgressNudges) {
@@ -1130,9 +1300,13 @@ export class ReverseController {
     this._updateDiag();
   }
 
-  _clearNudgeState() {
+  _clearNudgeState(resetHistory = false) {
     this.pendingNudge = false;
     this.noProgressNudges = 0;
+    if (resetHistory) {
+      this.lastEarliestBufferedSec = Infinity;
+      this.lastNudgeAt = -Infinity;
+    }
     if (this._nudgeSeekHandler) {
       this.video.removeEventListener?.('seeked', this._nudgeSeekHandler);
       this._nudgeSeekHandler = null;
@@ -1144,27 +1318,30 @@ export class ReverseController {
   }
 
   _enterTier2(speed, reason) {
+    this._closeTopLevelAudio();
     this.fallbackReason = reason;
     this.mode = REVERSE_MODES.TIER2_PLAYING;
-    this.video.muted = true;
+    this._writeNativeMuted(true);
     this.video.pause?.();
     this.seekFallback.start(speed, this.playheadSec);
     this._syncBadge();
+    this._updateDiag();
   }
 
   _createOverlayCanvas() {
     this._removeOverlayCanvas();
-    const parent = this.video.parentElement;
-    if (!parent) {
+    const parent = this.video.parentElement || this.video.parentNode;
+    if (!parent || typeof parent.appendChild !== 'function') {
       return null;
     }
     const canvas = this.video.ownerDocument.createElement('canvas');
     canvas.className = 'vsc-reverse-canvas';
     canvas.setAttribute('aria-hidden', 'true');
-    canvas.style.cssText =
-      'position:absolute;pointer-events:none;background:#000;margin:0;padding:0;border:0;z-index:1;';
+    const videoZ = getComputedStyle(this.video).zIndex;
+    const zIndex = videoZ && videoZ !== 'auto' ? videoZ : 'auto';
+    canvas.style.cssText = `position:absolute;pointer-events:none;background:#000;margin:0;padding:0;border:0;z-index:${zIndex};`;
 
-    // Insert immediately after <video> so sibling player controls and <vsc-controller> stay on top.
+    // Insert immediately after <video> so sibling player controls, captions, and <vsc-controller> stay on top.
     if (this.video.nextSibling) {
       parent.insertBefore(canvas, this.video.nextSibling);
     } else {
@@ -1175,15 +1352,28 @@ export class ReverseController {
   }
 
   _syncOverlayGeometry() {
-    if (!this.overlayCanvas || !this.video.parentElement) {
+    const parent = this.video.parentElement || this.video.parentNode;
+    if (!this.overlayCanvas || !parent) {
       return { width: this.video.clientWidth || 640, height: this.video.clientHeight || 360 };
     }
     const videoRect = this.video.getBoundingClientRect();
-    const offsetParent = this.overlayCanvas.offsetParent || this.video.parentElement;
-    const parentRect = offsetParent.getBoundingClientRect();
-
-    const top = videoRect.top - parentRect.top;
-    const left = videoRect.left - parentRect.left;
+    const offsetParent =
+      this.overlayCanvas.offsetParent || this.video.parentElement || parent.host || null;
+    let top = 0;
+    let left = 0;
+    if (offsetParent && typeof offsetParent.getBoundingClientRect === 'function') {
+      const parentRect = offsetParent.getBoundingClientRect();
+      top =
+        videoRect.top -
+        parentRect.top -
+        (offsetParent.clientTop || 0) +
+        (offsetParent.scrollTop || 0);
+      left =
+        videoRect.left -
+        parentRect.left -
+        (offsetParent.clientLeft || 0) +
+        (offsetParent.scrollLeft || 0);
+    }
     const width = Math.max(0, videoRect.width);
     const height = Math.max(0, videoRect.height);
 
@@ -1197,6 +1387,58 @@ export class ReverseController {
     this.overlayCanvas.style.clipPath = videoStyle.clipPath;
 
     return { width, height };
+  }
+
+  _installMutedInterceptor() {
+    if (this._mutedIntercepted || typeof HTMLMediaElement === 'undefined') {
+      return;
+    }
+    const protoDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+    const ownDesc = Object.getOwnPropertyDescriptor(this.video, 'muted');
+    if (!protoDesc?.set || !protoDesc?.get || (ownDesc && !ownDesc.configurable)) {
+      return;
+    }
+    this._savedMutedOwnDesc = ownDesc || null;
+    const self = this;
+    try {
+      Object.defineProperty(this.video, 'muted', {
+        configurable: true,
+        enumerable: protoDesc.enumerable ?? true,
+        get() {
+          return protoDesc.get.call(this);
+        },
+        set(val) {
+          if (!self._writingMuted) {
+            self.savedMuted = Boolean(val);
+            self._syncTopLevelAudioGain();
+            self._updateDiag();
+            protoDesc.set.call(this, true);
+            return;
+          }
+          protoDesc.set.call(this, Boolean(val));
+        },
+      });
+      this._mutedIntercepted = true;
+    } catch {
+      this._mutedIntercepted = false;
+    }
+  }
+
+  _removeMutedInterceptor() {
+    if (!this._mutedIntercepted) {
+      return;
+    }
+    this._mutedIntercepted = false;
+    try {
+      if (this._savedMutedOwnDesc) {
+        Object.defineProperty(this.video, 'muted', this._savedMutedOwnDesc);
+      } else {
+        delete this.video.muted;
+      }
+    } catch {
+      // ignore
+    }
+    this._savedMutedOwnDesc = null;
   }
 
   _attachOverlayObservers() {
@@ -1238,12 +1480,14 @@ export class ReverseController {
       this._syncTopLevelAudioGain();
       this._updateDiag();
     };
+    this._installMutedInterceptor();
     window.addEventListener('resize', this._resizeHandler, { passive: true });
     document.addEventListener('fullscreenchange', this._fullscreenHandler);
     this.video.addEventListener('volumechange', this._volumeChangeHandler);
   }
 
   _detachOverlayObservers() {
+    this._removeMutedInterceptor();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -1281,6 +1525,13 @@ export class ReverseController {
         this.rafId = null;
         return;
       }
+      if (nowMs - this._lastAudioAnchorSentAt >= 60) {
+        const anchor = this._getCurrentAudioAnchor();
+        if (anchor) {
+          this.mainPort.postMessage({ type: 'audio-anchor', ...anchor });
+          this._lastAudioAnchorSentAt = nowMs;
+        }
+      }
       this.mainPort.postMessage({ type: 'tick', nowMs });
       this.rafId = requestAnimationFrame(tick);
     };
@@ -1295,20 +1546,23 @@ export class ReverseController {
   }
 
   _hideTier1OverlayAndPause() {
-    // Pause and tear down the Worker/canvas cleanly on exit to forward playback;
-    // fresh canvas + ImageBitmap context are created on re-entry.
     this._teardownTier1Session();
   }
 
   _teardownTier1Session() {
     this._stopTier1Loop();
-    this._clearNudgeState();
+    this._clearNudgeState(true);
     this._clearSwitchWait();
+    if (this._sessionReadyTimer !== null) {
+      clearTimeout(this._sessionReadyTimer);
+      this._sessionReadyTimer = null;
+    }
     this._flushTopLevelAudio();
     this._detachOverlayObservers();
     this._removeOverlayCanvas();
     this.tier1Stats = null;
     this.qualitySwitching = false;
+    this._awaitingAudioFlush = false;
 
     if (this._windowMessageHandler) {
       window.removeEventListener('message', this._windowMessageHandler);
@@ -1345,10 +1599,18 @@ export class ReverseController {
   }
 
   _attachVisibilityListener() {
+    if (this._visibilityAttached) {
+      return;
+    }
+    this._visibilityAttached = true;
     document.addEventListener('visibilitychange', this._visibilityHandler);
   }
 
   _detachVisibilityListener() {
+    if (!this._visibilityAttached) {
+      return;
+    }
+    this._visibilityAttached = false;
     document.removeEventListener('visibilitychange', this._visibilityHandler);
   }
 
@@ -1361,7 +1623,10 @@ export class ReverseController {
       this.mainPort.postMessage({ type: 'tab-hidden', hidden });
       if (hidden) {
         this._stopTier1Loop();
-      } else if (this.mode === REVERSE_MODES.TIER1_PLAYING && !this.userPaused) {
+      } else if (
+        (this.mode === REVERSE_MODES.TIER1_PLAYING || this.mode === REVERSE_MODES.TIER1_STARTING) &&
+        !this.userPaused
+      ) {
         this._startTier1Raf();
       }
     }

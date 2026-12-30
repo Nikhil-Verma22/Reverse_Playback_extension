@@ -79,6 +79,7 @@ export class SeekFallback {
   setSpeed(speed) {
     this.speed = speed;
     if (this.running && !this.paused && !this.hiddenPaused && !this.inFlight) {
+      this._cancelPending();
       this._lastStepAt = performance.now();
       this._scheduleNextStep(0);
     }

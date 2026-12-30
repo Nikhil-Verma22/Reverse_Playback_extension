@@ -18,8 +18,15 @@ import {
 
 export function createWorkerHost({ isActive, getPreferences }) {
   let activeSession = null;
+  const extOrigin = (() => {
+    try {
+      return new URL(chrome.runtime.getURL('')).origin;
+    } catch {
+      return null;
+    }
+  })();
 
-  function destroySession(requestId) {
+  function destroySession(requestId, notifyEvicted = false) {
     if (!activeSession) {
       return;
     }
@@ -31,10 +38,18 @@ export function createWorkerHost({ isActive, getPreferences }) {
     if (s.readyTimer !== null) {
       clearTimeout(s.readyTimer);
     }
+    if (notifyEvicted) {
+      postToMain({
+        type: BRIDGE_MESSAGE_TYPES.SESSION_UNAVAILABLE,
+        requestId: s.requestId,
+        reason: FALLBACK_REASONS.WORKER_UNAVAILABLE,
+        detail: 'evicted',
+      });
+    }
     try {
       s.iframe.contentWindow?.postMessage(
         { channel: MESSAGE_CHANNELS.HOST_IFRAME, type: 'close', nonce: s.nonce },
-        '*'
+        extOrigin || '*'
       );
     } catch {
       // ignore detached iframe
@@ -57,8 +72,8 @@ export function createWorkerHost({ isActive, getPreferences }) {
       return;
     }
 
-    // Enforce max 1 active Tier 1 Worker per frame (demote prior session cleanly)
-    destroySession();
+    // Enforce max 1 active Tier 1 Worker per frame (notify displaced session cleanly)
+    destroySession(undefined, true);
 
     const mount = document.body || document.documentElement;
     if (!mount) {
@@ -70,7 +85,10 @@ export function createWorkerHost({ isActive, getPreferences }) {
       return;
     }
 
-    const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
     const iframe = document.createElement('iframe');
     iframe.src = chrome.runtime.getURL('reverse-host.html');
     iframe.setAttribute('aria-hidden', 'true');
@@ -113,7 +131,7 @@ export function createWorkerHost({ isActive, getPreferences }) {
               memoryBudgetMB: prefs.reverseMemoryBudgetMB,
               audioEnabled: prefs.reverseAudioEnabled,
             },
-            '*'
+            extOrigin || '*'
           );
         } catch {
           destroySession(requestId);
@@ -151,10 +169,11 @@ export function createWorkerHost({ isActive, getPreferences }) {
       return;
     }
 
-    // Messages from reverse-host.html iframe
+    // Messages from reverse-host.html iframe (validate extension origin when available)
     if (
       activeSession &&
       event.source === activeSession.iframe.contentWindow &&
+      (!extOrigin || event.origin === extOrigin) &&
       data.channel === MESSAGE_CHANNELS.HOST_IFRAME &&
       data.nonce === activeSession.nonce
     ) {
@@ -185,6 +204,21 @@ export function createWorkerHost({ isActive, getPreferences }) {
       return;
     }
 
+    // Close stale transferred port if a late 'ready' arrives after session teardown
+    if (
+      data.channel === MESSAGE_CHANNELS.HOST_IFRAME &&
+      data.type === 'ready' &&
+      data.mainPort &&
+      (!extOrigin || event.origin === extOrigin)
+    ) {
+      try {
+        data.mainPort.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     // Messages from MAIN world (ReverseController)
     if (event.source !== window || data.channel !== MESSAGE_CHANNELS.MAIN_BRIDGE) {
       return;
@@ -194,32 +228,6 @@ export function createWorkerHost({ isActive, getPreferences }) {
       case BRIDGE_MESSAGE_TYPES.REQUEST_SESSION:
         if (typeof data.requestId === 'string') {
           handleRequestSession(data.requestId);
-        }
-        break;
-      case BRIDGE_MESSAGE_TYPES.AUDIO_VOLUME:
-        if (activeSession && activeSession.requestId === data.requestId) {
-          activeSession.iframe.contentWindow?.postMessage(
-            {
-              channel: MESSAGE_CHANNELS.HOST_IFRAME,
-              type: 'volume',
-              nonce: activeSession.nonce,
-              volume: data.volume,
-              muted: data.muted,
-            },
-            '*'
-          );
-        }
-        break;
-      case BRIDGE_MESSAGE_TYPES.RESUME_AUDIO:
-        if (activeSession && activeSession.requestId === data.requestId) {
-          activeSession.iframe.contentWindow?.postMessage(
-            {
-              channel: MESSAGE_CHANNELS.HOST_IFRAME,
-              type: 'resume-audio',
-              nonce: activeSession.nonce,
-            },
-            '*'
-          );
         }
         break;
       case BRIDGE_MESSAGE_TYPES.DESTROY_SESSION:

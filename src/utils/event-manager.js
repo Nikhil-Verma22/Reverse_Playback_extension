@@ -167,6 +167,7 @@ class EventManager {
     }
     const origin = this.keyOrigin(event);
     if (
+      event.code === 'Space' &&
       origin &&
       (origin.nodeName === 'BUTTON' ||
         origin.nodeName === 'A' ||

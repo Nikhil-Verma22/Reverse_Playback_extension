@@ -228,13 +228,11 @@ function parseWebmStream(buffer) {
   let remainder = null;
   if (clusterStart >= 0 && buffer.byteLength > clusterStart) {
     while (clusterStart < buffer.byteLength) {
-      const nextIdx = findSequence(buffer, WEBM_CLUSTER_ID, clusterStart + 4);
-      if (nextIdx >= 0) {
-        parts.push({ isInit: false, bytes: buffer.slice(clusterStart, nextIdx) });
-        clusterStart = nextIdx;
-        continue;
+      if (buffer.byteLength - clusterStart < 4) {
+        remainder = buffer.slice(clusterStart);
+        break;
       }
-      // Check finite EBML Cluster size so partial split Clusters wait for remaining bytes.
+      // Check finite EBML Cluster size FIRST so payload bytes matching 0x1F43B675 never split valid Clusters.
       const sizeVint = readEbmlVint(buffer, clusterStart + 4);
       if (sizeVint && sizeVint.value >= 0) {
         const expectedEnd = clusterStart + 4 + sizeVint.length + sizeVint.value;
@@ -247,11 +245,16 @@ function parseWebmStream(buffer) {
           break;
         }
         clusterStart = expectedEnd;
-        const moreIdx = findSequence(buffer, WEBM_CLUSTER_ID, clusterStart);
-        if (moreIdx < 0) {
-          break;
-        }
-        clusterStart = moreIdx;
+        continue;
+      }
+      if (!sizeVint && buffer.byteLength - clusterStart < 12) {
+        remainder = buffer.slice(clusterStart);
+        break;
+      }
+      const nextIdx = findSequence(buffer, WEBM_CLUSTER_ID, clusterStart + 4);
+      if (nextIdx >= 0) {
+        parts.push({ isInit: false, bytes: buffer.slice(clusterStart, nextIdx) });
+        clusterStart = nextIdx;
         continue;
       }
       parts.push({ isInit: false, bytes: buffer.slice(clusterStart) });
@@ -262,18 +265,33 @@ function parseWebmStream(buffer) {
   return { parts, remainder };
 }
 
+function isIsobmffMagic(bytes) {
+  if (!bytes || bytes.byteLength < 8) {
+    return false;
+  }
+  const t = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+  return (
+    t === 'ftyp' || t === 'moov' || t === 'moof' || t === 'styp' || t === 'sidx' || t === 'emsg'
+  );
+}
+
 function detectFormat(mimeType, bytes) {
+  if (bytes && bytes.byteLength >= 4) {
+    if (findSequence(bytes.subarray(0, 4), WEBM_EBML_ID) === 0) {
+      return 'webm';
+    }
+    if (findSequence(bytes.subarray(0, 4), WEBM_CLUSTER_ID) === 0) {
+      return 'webm';
+    }
+    if (isIsobmffMagic(bytes)) {
+      return 'mp4';
+    }
+  }
   if (/webm/i.test(mimeType || '')) {
     return 'webm';
   }
   if (/mp4/i.test(mimeType || '')) {
     return 'mp4';
-  }
-  if (bytes && bytes.byteLength >= 4 && findSequence(bytes.subarray(0, 4), WEBM_EBML_ID) === 0) {
-    return 'webm';
-  }
-  if (bytes && bytes.byteLength >= 4 && findSequence(bytes.subarray(0, 4), WEBM_CLUSTER_ID) === 0) {
-    return 'webm';
   }
   return 'mp4';
 }
@@ -316,6 +334,22 @@ export class SegmentStore {
   }
 
   /**
+   * Handle SourceBuffer.changeType(mimeType) cleanly (e.g., MP4 <-> WebM switch).
+   */
+  changeTrackType(trackId, mimeType) {
+    const track = this.tracks.get(trackId);
+    if (!track || !mimeType) {
+      return;
+    }
+    const nextFormat = detectFormat(mimeType, null);
+    track.mimeType = mimeType;
+    if (nextFormat !== track.format) {
+      track.pendingBytes = null;
+      track.format = nextFormat;
+    }
+  }
+
+  /**
    * Append raw MSE bytes for a track. Returns newly materialized media segments.
    */
   appendSegment({
@@ -336,17 +370,24 @@ export class SegmentStore {
       this.registerTrack({ sourceId, trackId, kind, mimeType });
     }
     const track = this.tracks.get(trackId);
-    if (mimeType && !track.mimeType) {
+    if (mimeType && mimeType !== track.mimeType) {
+      const nextHintFormat = detectFormat(mimeType, null);
+      if (nextHintFormat !== track.format) {
+        track.pendingBytes = null;
+      }
       track.mimeType = mimeType;
     }
 
-    const merged = concatBytes(track.pendingBytes, raw);
+    const rawFormat = detectFormat(track.mimeType, raw);
+    const basePending = rawFormat !== track.format ? null : track.pendingBytes;
+    const merged = concatBytes(basePending, raw);
     const format = detectFormat(track.mimeType, merged);
     track.format = format;
 
     const { parts, remainder } =
       format === 'webm' ? parseWebmStream(merged) : parseIsobmffStream(merged);
-    track.pendingBytes = remainder;
+    const maxPending = REVERSE_DEFAULTS.maxPendingTrackBytes || 16 * 1024 * 1024;
+    track.pendingBytes = remainder && remainder.byteLength <= maxPending ? remainder : null;
 
     const emitted = [];
     for (const part of parts) {
@@ -355,6 +396,7 @@ export class SegmentStore {
         const initId = this._storeOrReuseInit(track, part.bytes);
         track.activeInitId = initId;
         if (prevInitId && prevInitId !== initId) {
+          this._pruneUnusedInits();
           emitted.push({
             initChanged: true,
             initId,
@@ -446,6 +488,23 @@ export class SegmentStore {
         this._deleteSegment(segSeq);
       }
     }
+    this._pruneUnusedInits();
+  }
+
+  _pruneUnusedInits() {
+    const activeInits = new Set();
+    for (const track of this.tracks.values()) {
+      if (track.activeInitId) {
+        activeInits.add(track.activeInitId);
+      }
+    }
+    for (const [initId, entry] of [...this.inits]) {
+      if (entry.refCount <= 0 && !activeInits.has(initId)) {
+        this.totalBytes = Math.max(0, this.totalBytes - entry.bytes.byteLength);
+        this.inits.delete(initId);
+        this.onDisposeInit?.(entry);
+      }
+    }
   }
 
   /**
@@ -477,13 +536,9 @@ export class SegmentStore {
         other.initId === seg.initId &&
         Math.abs(other.startSec - startSec) < 0.05 &&
         Math.abs(other.endSec - endSec) < 0.05;
+      const overlapSec = Math.min(other.endSec, endSec) - Math.max(other.startSec, startSec);
       const newerInitOverlap =
-        other.initId !== seg.initId &&
-        otherSeq < segSeq &&
-        other.startSec < endSec - 0.05 &&
-        other.endSec > startSec + 0.05 &&
-        other.startSec >= startSec - 0.1 &&
-        other.endSec <= endSec + 0.1;
+        other.initId !== seg.initId && otherSeq < segSeq && overlapSec > 0.05;
       if (sameInitDup || newerInitOverlap) {
         this._deleteSegment(otherSeq);
       }
