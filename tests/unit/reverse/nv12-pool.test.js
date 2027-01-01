@@ -25,16 +25,36 @@ describe('Nv12BufferPool & computeTargetDimensions', () => {
     expect(p60.scale).toBe(1);
   });
 
-  it('auto-scales 4K30 cleanly under budget with even-aligned dimensions', () => {
+  it('auto-scales 4K30 cleanly under budget with even-aligned dimensions (never below 1080p in native mode)', () => {
     const soft = 512 * MiB;
     const hard = Math.round(soft * 1.75);
 
-    const k4 = computeTargetDimensions(3840, 2160, 60, 1920, 1080, 1, soft, hard);
+    const k4 = computeTargetDimensions(3840, 2160, 60, 854, 480, 1, soft, hard, 'native');
     expect(k4.ok).toBe(true);
-    expect(k4.height).toBeLessThanOrEqual(1080);
+    expect(k4.height).toBeGreaterThanOrEqual(1080);
     expect(k4.width % 2).toBe(0);
     expect(k4.height % 2).toBe(0);
-    expect(2 * k4.gopBytes).toBeLessThanOrEqual(soft);
+    expect(2 * k4.gopBytes).toBeLessThanOrEqual(hard);
+  });
+
+  it('keeps 4K30 100% native under default 768 MiB soft / 1536 MiB hard caps', () => {
+    const soft = 768 * MiB;
+    const hard = 1536 * MiB;
+    const k4 = computeTargetDimensions(3840, 2160, 60, 854, 480, 1, soft, hard, 'native');
+    expect(k4.ok).toBe(true);
+    expect(k4.width).toBe(3840);
+    expect(k4.height).toBe(2160);
+    expect(k4.scale).toBe(1);
+  });
+
+  it('keeps 1080p unconditionally native even inside a small 540px CSS player box', () => {
+    const soft = 768 * MiB;
+    const hard = 1536 * MiB;
+    const p1080 = computeTargetDimensions(1920, 1080, 60, 960, 540, 1, soft, hard, 'native');
+    expect(p1080.ok).toBe(true);
+    expect(p1080.width).toBe(1920);
+    expect(p1080.height).toBe(1080);
+    expect(p1080.scale).toBe(1);
   });
 
   it('returns memory-budget-exceeded when even 480p violates hardCapBytes', () => {

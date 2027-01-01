@@ -125,7 +125,7 @@ describe('ActionHandler', () => {
     // negative playbackRate to the native HTMLMediaElement.
     mockVideo.playbackRate = 0.07;
     actionHandler.runAction('slower', 0.1);
-    expect(mockVideo.playbackRate).toBe(0.07);
+    expect(mockVideo.playbackRate).toBe(1.0);
     expect(mockVideo.vsc.reverseActive).toBe(true);
     expect(mockVideo.vsc.logicalSpeed).toBe(-0.07);
 
@@ -820,7 +820,7 @@ describe('ActionHandler', () => {
 
     // Negative speed enters logical reverse mode without writing playbackRate < 0
     await actionHandler.adjustSpeed(video, -1.0);
-    expect(video.playbackRate).toBe(16.0);
+    expect(video.playbackRate).toBe(1.0);
     expect(video.vsc.reverseActive).toBe(true);
     expect(video.vsc.logicalSpeed).toBe(-1.0);
 

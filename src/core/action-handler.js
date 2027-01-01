@@ -235,7 +235,12 @@ class ActionHandler {
    */
   seek(video, seekSeconds) {
     if (video.vsc?.reverseActive && video.vsc?.reverseController) {
-      video.vsc.reverseController.seekRelative(seekSeconds);
+      const invert =
+        video.vsc.logicalSpeed < 0 && this.config.settings.reverseInvertSeekKeys !== false;
+      const effectiveDelta = invert ? -seekSeconds : seekSeconds;
+      const mag = Math.abs(seekSeconds);
+      const hudLabel = seekSeconds >= 0 ? `▶ +${mag}s` : `◀ -${mag}s`;
+      video.vsc.reverseController.seekRelative(effectiveDelta, hudLabel);
       return;
     }
     // Use site-specific seeking (handlers return true if they handle it)
@@ -503,6 +508,9 @@ class ActionHandler {
       window.VSC.logger.debug(
         `Reverse/zero-stop speed target: current=${currentSpeed}, value=${value}, relative=${relative} -> ${targetSpeed}`
       );
+      if (targetSpeed < 0 && !video.vsc.reverseActive && video.playbackRate !== 1.0) {
+        this.writeRate(video, 1.0, { suppressEchoPropagation: true });
+      }
       if (typeof video.vsc.activateReverse === 'function') {
         video.vsc.activateReverse(targetSpeed);
       } else {
@@ -576,9 +584,18 @@ class ActionHandler {
       }
     }
     if (wasPlaying) {
-      const p = video.play?.();
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {});
+      const attemptPlay = () => {
+        if (video.vsc?.reverseActive) {
+          return;
+        }
+        const p = video.play?.();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {});
+        }
+      };
+      attemptPlay();
+      if (Number.isFinite(video.readyState) && video.readyState < 3 && video.addEventListener) {
+        video.addEventListener('canplay', attemptPlay, { once: true });
       }
       // Forward-playback recovery guard: if exiting reverse right after a YouTube
       // quality switch leaves <video> stuck below HAVE_FUTURE_DATA despite buffered

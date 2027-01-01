@@ -80,7 +80,8 @@ function init() {
       getPreferences: () => ({
         reverseEnabled: stored ? readPreference(stored, 'reverseEnabled') : false,
         reverseAudioEnabled: stored ? readPreference(stored, 'reverseAudioEnabled') : false,
-        reverseMemoryBudgetMB: stored ? readPreference(stored, 'reverseMemoryBudgetMB') : 512,
+        reverseMemoryBudgetMB: stored ? readPreference(stored, 'reverseMemoryBudgetMB') : 768,
+        reverseQualityMode: stored ? readPreference(stored, 'reverseQualityMode') : 'native',
       }),
     });
 

@@ -12,15 +12,21 @@ export const LOGICAL_SPEED_LIMITS = Object.freeze({
 
 export const REVERSE_DEFAULTS = Object.freeze({
   compressedBudgetBytes: 150 * 1024 * 1024, // 150 MiB shared ring buffer (video + audio)
-  preHandshakeBytes: 32 * 1024 * 1024, // 32 MiB pre-session MSE tap buffer
+  compressedBudgetBytes1080p: 48 * 1024 * 1024, // 48 MiB adaptive budget for <=1080p
+  compressedBudgetBytes4K: 160 * 1024 * 1024, // 160 MiB adaptive budget for >1080p / 4K
+  preHandshakeBytes: 48 * 1024 * 1024, // 48 MiB pre-session MSE tap buffer (scales up to 160 MiB for 4K)
+  preHandshakeBytes4K: 160 * 1024 * 1024,
   preHandshakeInitBytes: 8 * 1024 * 1024, // 8 MiB cap on retained init segments pre-handshake
-  softMemoryMB: 512, // Default NV12 soft budget (MiB)
-  hardMemoryCapMB: 900, // Absolute NV12 ceiling (MiB)
+  softMemoryMB: 768, // Default NV12 soft budget (MiB) — keeps 1080p & 2K native
+  hardMemoryCapMB: 1536, // Absolute NV12 ceiling (MiB) — allows 4K30 native on 8-16 GB machines
   minMemoryMB: 128,
-  maxMemoryMB: 900,
+  maxMemoryMB: 1536,
   audioMinSpeed: -2.0,
   audioMaxSpeed: -0.25,
+  audioWatchdogMinQueuedSec: 0.15,
+  audioWatchdogStallMs: 300,
   prefetchLeadSec: 6.0,
+  prefetchLead4KSec: 8.0,
   nudgeStepSec: 8.0,
   nudgeCooldownMs: 2500,
   nudgeTimeoutMs: 12000,

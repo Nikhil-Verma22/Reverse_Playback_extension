@@ -687,8 +687,8 @@ function validate() {
   if (memInput) {
     const rawMem = memInput.value.trim();
     const memNum = Number(rawMem);
-    if (rawMem === '' || !Number.isFinite(memNum) || memNum < 128 || memNum > 900) {
-      status.textContent = 'Error: Reverse memory budget must be between 128 and 900 MiB.';
+    if (rawMem === '' || !Number.isFinite(memNum) || memNum < 128 || memNum > 1536) {
+      status.textContent = 'Error: Reverse memory budget must be between 128 and 1536 MiB.';
       status.classList.add('show', 'error');
       window.validationTimeout = setTimeout(() => {
         status.textContent = '';
@@ -774,9 +774,13 @@ async function save_options() {
     const reverseEnabled = document.getElementById('reverseEnabled')?.checked ?? true;
     const reverseZeroStop = document.getElementById('reverseZeroStop')?.checked ?? false;
     const reverseAudioEnabled = document.getElementById('reverseAudioEnabled')?.checked ?? true;
+    const reverseInvertSeekKeys = document.getElementById('reverseInvertSeekKeys')?.checked ?? true;
+    const reverseQualityMode =
+      document.getElementById('reverseQualityMode')?.value === 'saver' ? 'saver' : 'native';
     const reverseMemoryBudgetMB = Math.round(
-      Number(document.getElementById('reverseMemoryBudgetMB')?.value ?? 512)
+      Number(document.getElementById('reverseMemoryBudgetMB')?.value ?? 768)
     );
+    const reverseDebugHud = document.getElementById('reverseDebugHud')?.checked ?? false;
     const siteRules = collectSiteRules();
     const customCSS = document.getElementById('controllerCSS').value;
 
@@ -820,7 +824,10 @@ async function save_options() {
       reverseEnabled: reverseEnabled,
       reverseZeroStop: reverseZeroStop,
       reverseAudioEnabled: reverseAudioEnabled,
+      reverseInvertSeekKeys: reverseInvertSeekKeys,
+      reverseQualityMode: reverseQualityMode,
       reverseMemoryBudgetMB: reverseMemoryBudgetMB,
+      reverseDebugHud: reverseDebugHud,
       keyBindings: keyBindings,
       siteRules: siteRules,
     };
@@ -877,8 +884,18 @@ async function restore_options() {
     if (document.getElementById('reverseAudioEnabled')) {
       document.getElementById('reverseAudioEnabled').checked = storage.reverseAudioEnabled ?? true;
     }
+    if (document.getElementById('reverseInvertSeekKeys')) {
+      document.getElementById('reverseInvertSeekKeys').checked =
+        storage.reverseInvertSeekKeys ?? true;
+    }
+    if (document.getElementById('reverseQualityMode')) {
+      document.getElementById('reverseQualityMode').value = storage.reverseQualityMode ?? 'native';
+    }
     if (document.getElementById('reverseMemoryBudgetMB')) {
-      document.getElementById('reverseMemoryBudgetMB').value = storage.reverseMemoryBudgetMB ?? 512;
+      document.getElementById('reverseMemoryBudgetMB').value = storage.reverseMemoryBudgetMB ?? 768;
+    }
+    if (document.getElementById('reverseDebugHud')) {
+      document.getElementById('reverseDebugHud').checked = storage.reverseDebugHud ?? false;
     }
 
     // Render the site rules in force: saved rules, a legacy blacklist, or the

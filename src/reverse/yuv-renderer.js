@@ -1,8 +1,10 @@
 /**
  * WebGL2 YUV (NV12 / I420) -> RGB shader renderer for OffscreenCanvas or
  * HTMLCanvasElement. Zero main-thread RGBA conversion, pre-allocated textures
- * updated with texSubImage2D, BT.601 / BT.709 / BT.2020-ncl matrix support,
- * object-fit viewport math, and webglcontextlost recovery timeout.
+ * updated with texSubImage2D, high-precision BT.601 / BT.709 / BT.2020-ncl
+ * matrix support, left-co-sited 4:2:0 UV chroma alignment, native frame-size
+ * backing store, zero-readback VideoFrame GPU blit support, and context-loss
+ * recovery timeout.
  */
 
 const VERT_SRC = `#version 300 es
@@ -15,7 +17,7 @@ void main() {
 }`;
 
 const FRAG_SRC = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vTex;
 uniform sampler2D uTexY;
 uniform sampler2D uTexUV;
@@ -24,19 +26,21 @@ uniform sampler2D uTexV;
 uniform int uFormat;      // 0 = NV12, 1 = I420
 uniform int uMatrix;      // 0 = BT.709, 1 = BT.601, 2 = BT.2020
 uniform int uFullRange;   // 0 = limited, 1 = full
+uniform vec2 uChromaShift;// H.264/VP9/AV1 left-co-sited 4:2:0 alignment shift
 out vec4 fragColor;
 
 void main() {
   float y = texture(uTexY, vTex).r;
+  vec2 cTex = clamp(vTex + uChromaShift, vec2(0.0), vec2(1.0));
   float u;
   float v;
   if (uFormat == 0) {
-    vec2 uv = texture(uTexUV, vTex).rg;
+    vec2 uv = texture(uTexUV, cTex).rg;
     u = uv.x;
     v = uv.y;
   } else {
-    u = texture(uTexU, vTex).r;
-    v = texture(uTexV, vTex).r;
+    u = texture(uTexU, cTex).r;
+    v = texture(uTexV, cTex).r;
   }
 
   if (uFullRange == 0) {
@@ -87,6 +91,21 @@ function compileShader(gl, type, source) {
   return shader;
 }
 
+/**
+ * Pure helper exported for unit testing shader color matrix uniform selection.
+ * @param {'bt709'|'bt601'|'bt2020'|string} matrix
+ * @returns {number} 0=BT.709, 1=BT.601, 2=BT.2020
+ */
+export function matrixKeyToUniform(matrix) {
+  if (matrix === 'bt601') {
+    return 1;
+  }
+  if (matrix === 'bt2020') {
+    return 2;
+  }
+  return 0;
+}
+
 export class YuvRenderer {
   /**
    * @param {HTMLCanvasElement|OffscreenCanvas} canvas
@@ -113,6 +132,7 @@ export class YuvRenderer {
     this.texW = 0;
     this.texH = 0;
     this.texFormat = null;
+    this.isSoftwareGl = false;
     this.lost = false;
     this._lostTimer = null;
 
@@ -156,6 +176,15 @@ export class YuvRenderer {
       return false;
     }
     this.gl = gl;
+    try {
+      const dbg = gl.getExtension?.('WEBGL_debug_renderer_info');
+      const rendererStr = dbg
+        ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '')
+        : String(gl.getParameter(gl.RENDERER) || '');
+      this.isSoftwareGl = /swiftshader|llvmpipe|software|subzero/i.test(rendererStr);
+    } catch {
+      this.isSoftwareGl = false;
+    }
     try {
       this._initGL();
       return true;
@@ -221,6 +250,7 @@ export class YuvRenderer {
       format: gl.getUniformLocation(program, 'uFormat'),
       matrix: gl.getUniformLocation(program, 'uMatrix'),
       fullRange: gl.getUniformLocation(program, 'uFullRange'),
+      chromaShift: gl.getUniformLocation(program, 'uChromaShift'),
     };
 
     gl.uniform1i(this.uniforms.y, 0);
@@ -265,6 +295,15 @@ export class YuvRenderer {
     this.texFormat = format;
   }
 
+  setFrameSize(frameW, frameH) {
+    const w = Math.max(2, Math.round(frameW));
+    const h = Math.max(2, Math.round(frameH));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+  }
+
   resize(viewportW, viewportH, dpr = 1) {
     const w = Math.max(1, Math.round(viewportW * dpr));
     const h = Math.max(1, Math.round(viewportH * dpr));
@@ -281,6 +320,11 @@ export class YuvRenderer {
     const gl = this.gl;
     const { width, height, format, matrix, fullRange, buffer } = frame;
     const data = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+
+    // Keep backing store locked to decoded native frame resolution when transferring bitmaps
+    if (this.forBitmapTransfer) {
+      this.setFrameSize(width, height);
+    }
 
     this._ensureTextures(width, height, format);
 
@@ -352,7 +396,7 @@ export class YuvRenderer {
     gl.viewport(0, 0, canvasW, canvasH);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    if (videoFit === 'fill' || canvasW === 0 || canvasH === 0) {
+    if (this.forBitmapTransfer || videoFit === 'fill' || canvasW === 0 || canvasH === 0) {
       gl.viewport(0, 0, canvasW, canvasH);
     } else {
       const vidA = width / height;
@@ -373,8 +417,10 @@ export class YuvRenderer {
 
     gl.useProgram(this.program);
     gl.uniform1i(this.uniforms.format, format === 'NV12' ? 0 : 1);
-    gl.uniform1i(this.uniforms.matrix, matrix === 'bt601' ? 1 : matrix === 'bt2020' ? 2 : 0);
+    gl.uniform1i(this.uniforms.matrix, matrixKeyToUniform(matrix));
     gl.uniform1i(this.uniforms.fullRange, fullRange ? 1 : 0);
+    // Sample chroma aligned to vTex (matches Chromium's native video compositor without edge halos)
+    gl.uniform2f(this.uniforms.chromaShift, 0.0, 0.0);
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

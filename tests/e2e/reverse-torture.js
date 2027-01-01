@@ -294,14 +294,14 @@ function generateFixtures(tmpDir) {
     av1,
   ]);
 
-  // 6. High-bitrate 48s CBR fMP4 (~90 MiB via nal-hrd filler) so 32 MiB pre-handshake
+  // 6. High-bitrate 60s CBR fMP4 (~114 MiB via nal-hrd filler) so 48 MiB pre-handshake
   //    ring buffer definitely evicts early history and forces >= 4 backward prefetch cycles.
   const exhaust = path.join(tmpDir, 'exhaust-cbr.mp4');
   ffmpeg([
     '-f',
     'lavfi',
     '-i',
-    'testsrc=size=320x180:rate=30:duration=48',
+    'testsrc=size=320x180:rate=30:duration=60',
     '-c:v',
     'libx264',
     '-preset',
@@ -1165,7 +1165,7 @@ async function getSnapshot(page) {
       ytPlayAria: playBtn?.getAttribute('aria-label') ?? null,
       ytPlayTitle: playBtn?.getAttribute('title') ?? null,
       ytPlayPathD: playPath?.getAttribute('d') ?? null,
-      ytPauseOverlayDisplay: pauseOverlay?.style?.display ?? '',
+      ytPauseOverlayDisplay: pauseOverlay ? getComputedStyle(pauseOverlay).display : '',
       ytPlayingMode: Boolean(player?.classList?.contains('playing-mode')),
       ytPausedMode: Boolean(player?.classList?.contains('paused-mode')),
       seekLogLen: window.__seekLog?.length ?? 0,
@@ -1552,14 +1552,24 @@ async function scenarioYtUiSync(browser, baseUrl) {
     if (!pausedSnap.videoPaused) {
       failures.push('Clicking .ytp-play-button woke forward <video> playback!');
     }
-    if (pausedSnap.ytPlayAria !== 'Play (k)') {
+    const playBtnState = await page.evaluate(() => {
+      const btn = document.querySelector('.ytp-play-button');
+      return {
+        hasPausedClass: btn?.classList.contains('vsc-reverse-paused') ?? false,
+        hasPlayingClass: btn?.classList.contains('vsc-reverse-playing') ?? false,
+        hasOverlay: Boolean(btn?.querySelector('.vsc-yt-play-overlay')),
+        pathD: btn?.querySelector('svg path')?.getAttribute('d') ?? null,
+      };
+    });
+    metrics.pausedSnap.playBtnState = playBtnState;
+    if (!playBtnState.hasPausedClass || playBtnState.hasPlayingClass || !playBtnState.hasOverlay) {
       failures.push(
-        `Expected aria-label "Play (k)" when paused in reverse, got "${pausedSnap.ytPlayAria}"`
+        `Expected non-destructive .vsc-reverse-paused overlay when paused, got ${JSON.stringify(playBtnState)}`
       );
     }
-    if (pausedSnap.ytPlayPathD === YT_PAUSE_PATH) {
+    if (playBtnState.pathD !== YT_PAUSE_PATH) {
       failures.push(
-        'BUG: .ytp-play-button SVG <path> STILL shows PAUSE icon when reverse is paused after entering while playing forward!'
+        `BUG: .ytp-play-button SVG <path> was mutated! Expected original "${YT_PAUSE_PATH}", got "${playBtnState.pathD}"`
       );
     }
 
@@ -1866,26 +1876,38 @@ async function scenarioQualityCodecSwitch(browser, baseUrl) {
     }
 
     if (expectReenter) {
-      await sleep(500);
-      const afterSwap = await getSnapshot(page);
-      metrics[label] = {
-        reverseActiveAfterSwap: afterSwap.reverseActive,
-        canvasCountAfterSwap: afterSwap.canvasCount,
-      };
-      if (afterSwap.reverseActive || afterSwap.canvasCount !== 0) {
-        failures.push(
-          `[${label}] Old session was not cleanly torn down on MediaSource replace: ${JSON.stringify(metrics[label])}`
-        );
+      // Sprint #3 contract: same-URL MediaSource swap (quality switch) preserves negative
+      // logicalSpeed and auto-resumes in Tier 1 without resetting to +0.10 or requiring manual re-entry.
+      let autoResumed = false;
+      let post = null;
+      const swapDeadline = Date.now() + 8000;
+      while (Date.now() < swapDeadline) {
+        await sleep(300);
+        const s = await getSnapshot(page);
+        post = s;
+        if (
+          s.reverseActive &&
+          s.logicalSpeed === -1 &&
+          s.telemetry?.activeTier === 1 &&
+          s.telemetry?.mode === 'tier1-playing' &&
+          !s.telemetry?.qualitySwitching &&
+          !s.telemetry?.buffering
+        ) {
+          autoResumed = true;
+          break;
+        }
       }
-      await setSpeed(page, -1.0);
-      await waitForTier1(page);
-      await sleep(900);
-      const post = await getSnapshot(page);
-      metrics[label].reenterMode = post.telemetry?.mode;
-      metrics[label].reenterPts = Number((post.telemetry?.ptsSec ?? -1).toFixed(2));
-      if (post.telemetry?.activeTier !== 1) {
+      metrics[label] = {
+        reverseActiveAfterSwap: post?.reverseActive,
+        logicalSpeedAfterSwap: post?.logicalSpeed,
+        canvasCountAfterSwap: post?.canvasCount,
+        autoResumed,
+        reenterMode: post?.telemetry?.mode,
+        reenterPts: Number((post?.telemetry?.ptsSec ?? -1).toFixed(2)),
+      };
+      if (!autoResumed || post?.telemetry?.activeTier !== 1) {
         failures.push(
-          `[${label}] Re-enter after MediaSource replace did not stay Tier 1: ${JSON.stringify(metrics[label])}`
+          `[${label}] Same-URL MediaSource replace did not preserve -1.0x and auto-resume in Tier 1: ${JSON.stringify(metrics[label])}`
         );
       }
       return;
@@ -1981,14 +2003,35 @@ async function scenarioQualityCodecSwitch(browser, baseUrl) {
       expectCodecPrefix: 'avc1',
     });
 
-    // 3. Full MediaSource replacement mid-reverse + re-enter Tier 1
+    // 3. Full MediaSource replacement mid-reverse on same URL (preserves -1.0x & auto-resumes)
     // (Chromium rejects addSourceBuffer for a second video track on a MediaSource
     // once the first SourceBuffer has initialized, even after removeSourceBuffer.)
     await checkSwitch('full_mediasource_replace', () => window.__replaceMediaSource(), {
       expectReenter: true,
     });
 
-    // Exit cleanly with R
+    // 4. SPA URL change + MediaSource reset MUST tear down old session cleanly
+    await page.evaluate(() => {
+      history.pushState({}, '', '/quality-codec-switch?v=other-video-id');
+      document.getElementById('v')?.vsc?.reverseController?.handleMediaReset?.();
+    });
+    await sleep(300);
+    const navExitSnap = await getSnapshot(page);
+    metrics.spaUrlChangeTeardown = {
+      reverseActive: navExitSnap.reverseActive,
+      canvasCount: navExitSnap.canvasCount,
+      audioCtxState: navExitSnap.audioCtxState,
+    };
+    if (navExitSnap.reverseActive || navExitSnap.canvasCount !== 0) {
+      failures.push(
+        `SPA URL-change teardown failed: ${JSON.stringify(metrics.spaUrlChangeTeardown)}`
+      );
+    }
+
+    // Re-enter briefly and verify clean exit with R
+    await setSpeed(page, -1.0);
+    await waitForTier1(page);
+    await sleep(300);
     await page.keyboard.press('r');
     await sleep(400);
     const exitSnap = await getSnapshot(page);
@@ -2012,10 +2055,10 @@ async function scenarioQualityCodecSwitch(browser, baseUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario D: Unbuffered History Exhaustion (>32 MiB ring buffer, 4+ cycles)
+// Scenario D: Unbuffered History Exhaustion (>48 MiB ring buffer, 4+ cycles)
 // ---------------------------------------------------------------------------
 async function scenarioHistoryExhaustion(browser, baseUrl) {
-  const name = 'D. Unbuffered History Exhaustion (>32 MiB, 4+ prefetch cycles to 00:00)';
+  const name = 'D. Unbuffered History Exhaustion (>48 MiB, 4+ prefetch cycles to 00:00)';
   const page = await browser.newPage();
   await page.setViewport({ width: 1280, height: 800 });
   const errors = [];

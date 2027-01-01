@@ -35,7 +35,10 @@ const PREFERENCE_KEYS = [
   'reverseEnabled',
   'reverseZeroStop',
   'reverseAudioEnabled',
+  'reverseInvertSeekKeys',
+  'reverseQualityMode',
   'reverseMemoryBudgetMB',
+  'reverseDebugHud',
 ];
 
 /**
@@ -114,7 +117,10 @@ describe('projectPreferences', () => {
       reverseEnabled: true,
       reverseZeroStop: false,
       reverseAudioEnabled: true,
-      reverseMemoryBudgetMB: 512,
+      reverseInvertSeekKeys: true,
+      reverseQualityMode: 'native',
+      reverseMemoryBudgetMB: 768,
+      reverseDebugHud: false,
     });
   });
 

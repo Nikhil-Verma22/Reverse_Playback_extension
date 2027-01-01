@@ -264,12 +264,14 @@ return round2(Math.min(MAX_MAG, Math.max(-MAX_MAG, target)));
 
 Note how `0.25 - 0.25 -> -0.25`, `0.10 - 0.10 -> -0.10`, `0.07 - 0.10 -> -0.07`, `0.50 - 0.45 -> -0.07`, `0.05 + 0.10 -> 0.10`, `-0.25 + 0.25 -> 0.25`, and `reverseEnabled: false` matches upstream 100%.
 
-#### 2. `readMemoryBudgetMB(value)` (`src/utils/runtime-settings.js`)
+#### 2. `readMemoryBudgetMB(value)` & `readQualityMode(value)` (`src/utils/runtime-settings.js`)
 
 ```js
 const n = readNumber(value);
-return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)));
+return n === undefined ? undefined : Math.min(1536, Math.max(128, Math.round(n)));
 ```
+
+`reverseQualityMode` defaults to `'native'` (`'native' | 'low-ram'`), `reverseMemoryBudgetMB` defaults to `768` (`[128, 1536]`), `reverseInvertSeekKeys` defaults to `true`, and `reverseDebugHud` defaults to `false`.
 
 #### 3. `SegmentStore` (`src/reverse/segment-store.js`)
 
@@ -282,7 +284,7 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 - `pinSegments(segSeqs)` / `unpinSegments(segSeqs)` protect `slotA`, `slotB`, and in-flight decodes.
 - **Eviction (`evictToBudget(activeTimeSec)`):**
   1. Evict non-pinned segments with `startSec !== null && startSec > activeTimeSec` sorted by `startSec` **descending** (furthest future first).
-  2. If still over `maxCompressedBytes` (`150 MiB`), evict non-pinned segments with `endSec === null || endSec <= activeTimeSec` sorted by `(startSec ?? -Infinity)` **ascending** (oldest past first), skipping any segment covering `activeTimeSec`.
+  2. If still over `maxCompressedBytes` (adaptive: `48 MiB` for `<= 1080p`, `160 MiB` for `> 1080p` / 4K), evict non-pinned segments with `endSec === null || endSec <= activeTimeSec` sorted by `(startSec ?? -Infinity)` **ascending** (oldest past first), skipping any segment covering `activeTimeSec`.
   3. Decrement `initId` ref-counts; remove/dispose unused `initId` entries only when `refCount === 0`.
 - Ignores `SourceBuffer.remove()`.
 
@@ -300,15 +302,21 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 
 #### 5. `Nv12BufferPool` & `gop-worker.js`
 
-- **Memory math (binary MiB):** `softCapBytes = memoryBudgetMB * 1024 * 1024` (default `512 MiB`), `hardCapBytes = Math.min(900 * 1024 * 1024, Math.round(softCapBytes * 1.75))` (default `896 MiB`).
-- `computeTargetDimensions(codedW, codedH, gopFrames, viewportW, viewportH, dpr, softCapBytes, hardCapBytes)`:
-  - `rawTwoGopBytes = 2 * gopFrames * Math.ceil(codedW * codedH * 1.5)`.
-  - If `codedH <= 1080 && rawTwoGopBytes <= hardCapBytes`: return native even-aligned `{ width: codedW, height: codedH, scale: 1 }`.
-  - Otherwise iterate descending candidate heights starting from `Math.min(codedH, Math.max(480, Math.floor((viewportH * dpr) / 2) * 2))` (if `viewportH > 0`), then `[1440, 1080, 720, 480]`, deduplicated & `<= codedH`. Pick the largest even-aligned height whose `2 * gopFrames * Math.ceil(outW * outH * 1.5) <= softCapBytes` (retrying against `hardCapBytes` down to `480p` if none fits `softCapBytes`). If even `480p` exceeds `hardCapBytes`, return `{ ok: false, reason: 'memory-budget-exceeded' }` -> Tier 2.
+- **Memory math (binary MiB):** `softCapBytes = memoryBudgetMB * 1024 * 1024` (default `768 MiB`), `hardCapBytes = Math.min(1536 * 1024 * 1024, Math.round(softCapBytes * 2))` (default `1536 MiB`).
+- `computeTargetDimensions(codedW, codedH, gopFrames, viewportW, viewportH, dpr, softCapBytes, hardCapBytes, qualityMode)`:
+  - Unconditional `scale = 1.0` for all streams `<= 1080p` regardless of player CSS height, and native `1440p` / `4K30` whenever within `hardCapBytes`.
+  - In `'native'` mode (default), floors downscaling at `1080p` (never drops 4K to 720p unless even `1080p` exceeds `hardCapBytes`).
+  - Uses area/box-filter averaging (never raw point-sampling) for 2x, 3x, general, `P010`, and `I420P10` downscales.
+- **Smart zero-readback GPU blit + `sw-nv12` fallback:**
+  - For `> 1080p` on non-software WebGL renderers (`!isSoftwareGl`), tries `hardwareAcceleration: 'prefer-hardware'` and blits `VideoFrame` directly on-GPU to preserve native 2K/4K sharpness with synchronous `frame.close()`. Automatically falls back to decoupled `prefer-software` NV12 on SwiftShader/llvmpipe or allocation/decoder error.
+- **Entry, seeking, and prefetch:**
+  - Immediate `<video>` `createImageBitmap` snapshot on Tier 1 entry + tail-slice `[keyframe..targetUs + 250ms]` decode to avoid entry stalls.
+  - Monotonic `seekEpoch` filters stale in-flight `ready`/`frame`/`audio-flush` messages; pause-freeze guards keep `playheadSec` locked while `userPaused || TIER1_PAUSED`.
+  - Adaptive decode yield cadence (2/4/8 frames) and proactive 2–3 GOP prefetch lookahead (`prefetchLead4KSec = 8.0s`).
 - **Surface pool guard & `VideoFrame` hygiene:**
   - Every `VideoDecoder.output(frame)` increments `openVideoFrames` at entry inside `try/catch/finally`. If `generation !== activeGeneration`, calls `frame.close()` immediately.
   - Omits `opts.format` on `frame.copyTo()` for native YUV planar reads (`NV12`, `I420`, `I420P10`/`P010` — detecting exact 10-bit `frame.format` prefix). Uses even-aligned `rect` from `frame.visibleRect` and reads returned `PlaneLayout[]` (`offset`, `stride`) to pack tightly into pooled `width * height * 1.5` buffers.
-  - **`SegmentStore` API & shared `150 MiB` budget** (shared across video + audio tracks):
+  - **`SegmentStore` API & adaptive `48 MiB` / `160 MiB` budget** (shared across video + audio tracks):
   - `registerTrack({ sourceId, trackId, kind, mimeType })`
   - `appendSegment({ sourceId, trackId, kind, mimeType, mode, timestampOffset, seq, bytes }) -> Array<{ segSeq, trackId, kind, initId, bytes, timestampOffset, mode }>`
   - `setSegmentRange(segSeq, startSec, endSec)`
@@ -325,23 +333,26 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 
 #### 6. `YuvRenderer` (`src/reverse/yuv-renderer.js`)
 
-- GLSL ES 3.00 shaders for `NV12` (`R8` + `RG8`) and `I420` (`R8` + `R8` + `R8`), plus `RGBA` fallback if needed for small test frames. Supports BT.709, BT.601, and BT.2020-ncl matrix uniforms + full/limited range uniforms.
-- Pre-allocated textures updated with `gl.texSubImage2D` (handling `UNPACK_ALIGNMENT = 1`).
+- GLSL ES 3.00 shaders (`precision highp float;`) for `NV12` (`R8` + `RG8`) and `I420` (`R8` + `R8` + `R8`), plus `RGBA` fallback if needed for small test frames. Supports BT.709 (default `>= 720p`), BT.601 (default `< 720p`), and BT.2020-ncl matrix uniforms + full/limited range uniforms.
+- `uChromaShift` set to `(0.0, 0.0)` to avoid edge halos under `GL_LINEAR` filtering at sharp vertical transitions.
+- Pre-allocated textures updated with `gl.texSubImage2D` (handling `UNPACK_ALIGNMENT = 1`); overlay `<canvas>` backing store stays locked to decoded native frame dimensions while CSS layout tracks the `<video>` rect.
 - `webglcontextlost` marks lost and schedules a 1000 ms recovery timeout -> emits `webgl-context-lost` fallback if not restored.
+- Exposes `isSoftwareGl` via `WEBGL_debug_renderer_info` to select GPU blit vs `sw-nv12`.
 
 #### 7. Reversed Audio (Top-Level `AudioContext` in `ReverseController` + `gop-worker.js`)
 
 - Active in Tier 1 when `reverseAudioEnabled === true` and `-2.0 <= speed <= -0.25` (legacy `reverse-audio-worklet.js` remains built on disk and supported via explicit `attachAudioPort()`, but live playback defaults to `useMainAudio = true`).
 - `ReverseController._ensureTopLevelAudio()` creates/resumes the top-level page `AudioContext` + `GainNode` synchronously inside the user's hotkey/click handler (`setSpeed()` / `togglePause()`), guaranteeing autoplay unlock across Chrome and Brave. `GainNode.gain.value` tracks `video.volume` and `savedMuted` live (ignoring the synthetic `video.muted = true` used to silence native `<video>`).
-- `gop-worker.js` decodes both separate `audio/` `SourceBuffer`s (YouTube WebM Opus `itag 251` including negative pre-skip timestamps, and fMP4 AAC `itag 140`) and embedded audio tracks inside muxed `video/` segments when no separate audio track exists. It caches `AudioDecoder.isConfigSupported()` per `initId`, deduplicates/sorts packets ascending, feeds 16-frame forward batches + 2 discarded preroll frames with synthetic monotonic timestamps, copies via `f32-planar` (falling back to interleaved `f32` de-interleaving if needed), reverses each channel plane, clears `audioMetaQueue` in `finally`, stitches `[newest..oldest]` into one contiguous planar `Float32Array[]` `audio-block` (~200–400 ms), and transfers zero-copy over `mainPort`.
-- `ReverseController._scheduleAudioBlock()` drops stale blocks whose `startMediaTimeUs / 1e6 > playheadSec + 0.5` (preserving upcoming reverse lookahead blocks **below** `playheadSec`), schedules gapless `AudioBufferSourceNode`s using `node.playbackRate.setValueAtTime(absRate, ctx.currentTime)`, and flushes active nodes on seek, pause, buffering, quality switch, or `audio-flush` epoch bump.
+- `gop-worker.js` decodes both separate `audio/` `SourceBuffer`s (YouTube WebM Opus `itag 251` including negative pre-skip timestamps, and fMP4 AAC `itag 140`) and embedded audio tracks inside muxed `video/` segments when no separate audio track exists. It caches `AudioDecoder.isConfigSupported()` per `initId`, deduplicates/sorts packets ascending, feeds 16-frame forward batches + 2 discarded preroll frames (Opus 48/10, AAC 32/3) with synthetic monotonic timestamps, copies via `f32-planar` (falling back to interleaved `f32` de-interleaving if needed), reverses each channel plane, applies 3 ms cosine crossfade ramps at GOP swaps / stitch breaks / flush, clears `audioMetaQueue` in `finally`, stitches `[newest..oldest]` into one contiguous planar `Float32Array[]` `audio-block` (~200–400 ms), and transfers zero-copy over `mainPort`.
+- **300 ms audio starvation watchdog:** if `audioQueuedSec < 0.15s` for `> 300 ms` while video is actively reversing in audio speed bounds, re-anchors audio across a widened `4.0s` segment window (`[ptsSec - 4s, ptsSec + 0.5s]`) and re-primes `AudioDecoder`.
+- `ReverseController._scheduleAudioBlock()` drops stale blocks whose `startMediaTimeUs / 1e6 > playheadSec + 0.5` (preserving upcoming reverse lookahead blocks **below** `playheadSec`), tracks `seekEpoch` on `audio-flush` / `audio-block`, schedules gapless `AudioBufferSourceNode`s using `node.playbackRate.setValueAtTime(absRate, ctx.currentTime)`, and flushes active nodes on seek, pause, buffering, quality switch, or `audio-flush` epoch bump.
 
 #### 7b. YouTube Player UI Sync (`src/reverse/youtube-ui-sync.js`)
 
-- Detects `.html5-video-player` ancestor; mirrors `.ytp-time-current` (`formatMediaTime()` supporting `H:MM:SS` and `M:SS`), `.ytp-play-progress` (`scaleX`), and `.ytp-scrubber-container` (`translateX`) at ~8 Hz (`125 ms`) from live `ptsSec` without hammering `video.currentTime`.
-- Mirrors `.ytp-play-button` SVG `<path>` `d`, `aria-label`, `title`, `data-title-no-tooltip`, `.playing-mode`/`.paused-mode` on `.html5-video-player`, and hides `.ytp-pause-overlay` reversibly while reversing.
-- Capture-phase click/pointer handlers intercept `.ytp-play-button`, video canvas clicks, and `.ytp-progress-bar` clicks/drags to toggle reverse play/pause or seek the reverse engine cleanly while leaving settings/quality/volume/mute/captions/fullscreen/next/prev/VSC badge clicks untouched.
-- Restores every mutated DOM attribute, class, text, transform, and overlay display cleanly in `restore()`.
+- Detects `.html5-video-player` ancestor; mirrors `.ytp-time-current` (`formatMediaTime()` supporting `H:MM:SS` for 3h+ videos and `M:SS`), `.ytp-play-progress` (`scaleX`), and `.ytp-scrubber-container` (`translateX`) at ~8 Hz (`125 ms`) from live `ptsSec` without hammering `video.currentTime`.
+- **Non-destructive Play/Pause indicator:** NEVER mutates YouTube's internal `.ytp-play-button` `<svg>`/`<path>` DOM children or native `aria-label`/`title`. Injects scoped `<style id="vsc-yt-reverse-ui-style">` and a pointer-transparent `.vsc-yt-play-overlay` toggled strictly via `.vsc-reverse-playing` / `.vsc-reverse-paused`, and hides `.ytp-pause-overlay` / `.ytp-bezel` via `.vsc-reverse-active` CSS rules.
+- `window` capture-phase click/pointer handlers intercept `.ytp-play-button`, single-clicks on the video/canvas surface (`event.detail < 2` so dblclick fullscreen passes through), and `.ytp-progress-bar` clicks/drags while leaving settings/quality/volume/mute/captions/fullscreen/next/prev/endscreen/ad-skip/inputs/VSC badge untouched.
+- Cleans up all listeners (including `pointercancel` and `blur`), removes `.vsc-yt-play-overlay` and scoped classes, and restores saved timestamp/transform styles in `restore()`.
 
 #### 8. `SeekFallback` (Tier 2, `src/reverse/seek-fallback.js`)
 
@@ -363,18 +374,18 @@ return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)))
 
 ## Risks & Mitigations
 
-| Risk                                                                 | Mitigation                                                                                                                                    |
-| :------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| Global Chromium hardware `VideoDecoder` session limit (4–16 tabs)    | Max 1 active Tier 1 Worker per tab; close `VideoDecoder` after 5s hidden grace period; fallback to Tier 2 on `decoder-error`.                 |
-| Multi-tab RAM stacking (each active Worker <= 150 MiB + 512–900 MiB) | Lazy Worker spawn (only on negative speed); explicit teardown on SPA nav/`pagehide`; user-configurable `reverseMemoryBudgetMB` (128–900 MiB). |
-| YouTube `frame-src` blocking `chrome-extension://` iframe            | 1500 ms ready timeout emits `iframe-blocked` -> clean Tier 2 fallback, zero hang.                                                             |
-| `use_dynamic_url: true` quirk with extension iframes                 | Verified explicitly in Chrome E2E test; fallback config documented if incompatible.                                                           |
-| MPL-2.0 notice requirement for `mediabunny`                          | Copy `node_modules/mediabunny/LICENSE` into `dist/MEDIABUNNY-LICENSE` in `scripts/build.mjs`.                                                 |
-| Anti-tamper / prototype patch detection                              | Passive hook only (zero network/DOM mutation); immediately stops cloning on `vsc-reverse-disable` kill-switch.                                |
+| Risk                                                                  | Mitigation                                                                                                                                                                  |
+| :-------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Global Chromium hardware `VideoDecoder` session limit (4–16 tabs)     | Max 1 active Tier 1 Worker per tab; close `VideoDecoder` after 5s hidden grace period; fallback to Tier 2 on `decoder-error`.                                               |
+| Multi-tab RAM stacking (each active Worker <= 160 MiB + 768–1536 MiB) | Lazy Worker spawn (only on negative speed); explicit teardown on SPA nav/`pagehide`; user-configurable `reverseMemoryBudgetMB` (128–1536 MiB) and `'low-ram'` quality mode. |
+| YouTube `frame-src` blocking `chrome-extension://` iframe             | 1500 ms ready timeout emits `iframe-blocked` -> clean Tier 2 fallback, zero hang.                                                                                           |
+| `use_dynamic_url: true` quirk with extension iframes                  | Verified explicitly in Chrome E2E test; fallback config documented if incompatible.                                                                                         |
+| MPL-2.0 notice requirement for `mediabunny`                           | Copy `node_modules/mediabunny/LICENSE` into `dist/MEDIABUNNY-LICENSE` in `scripts/build.mjs`.                                                                               |
+| Anti-tamper / prototype patch detection                               | Passive hook only (zero network/DOM mutation); immediately stops cloning on `vsc-reverse-disable` kill-switch.                                                              |
 
 ## Non-Functional Requirements
 
-- **Security & Privacy:** No `chrome.*` APIs in `MAIN` world; `reverse-host.html` has zero `chrome.storage` access; `reverseMemoryBudgetMB` and `reverseAudioEnabled` flow solely from `ISOLATED` world to `reverse-host.js`; `use_dynamic_url: true` prevents static extension fingerprinting.
+- **Security & Privacy:** No `chrome.*` APIs in `MAIN` world; `reverse-host.html` has zero `chrome.storage` access; `reverseMemoryBudgetMB`, `reverseQualityMode`, `reverseInvertSeekKeys`, `reverseDebugHud`, and `reverseAudioEnabled` flow solely from `ISOLATED` world to page/host; `use_dynamic_url: true` prevents static extension fingerprinting.
 - **Rollout & Rollback:** `reverseEnabled = false` exits any active reverse session live via `VSC_STORAGE_CHANGED` and restores upstream `[0.07, 16]` behavior.
 
 ### Additional Resources
@@ -396,7 +407,7 @@ Pure ES module exporting `LOGICAL_SPEED_LIMITS`, `REVERSE_DEFAULTS`, `REVERSE_MO
 
 #### 2. `src/utils/runtime-settings.js` (Modify)
 
-Keep `SPEED_LIMITS`, `normalizeSpeed()`, and `normalizeRememberedSpeed()` strictly positive. Add `readMemoryBudgetMB()` and 4 runtime entries in `PREFERENCES`: `reverseEnabled` (`true`), `reverseZeroStop` (`false`), `reverseAudioEnabled` (`true`), `reverseMemoryBudgetMB` (`512`, `[128, 900]`).
+Keep `SPEED_LIMITS`, `normalizeSpeed()`, and `normalizeRememberedSpeed()` strictly positive. Add `readMemoryBudgetMB()` and `readQualityMode()` plus 7 reverse runtime entries in `PREFERENCES`: `reverseEnabled` (`true`), `reverseZeroStop` (`false`), `reverseAudioEnabled` (`true`), `reverseInvertSeekKeys` (`true`), `reverseQualityMode` (`'native'`), `reverseMemoryBudgetMB` (`768`, `[128, 1536]`), `reverseDebugHud` (`false`).
 
 #### 3. `src/utils/constants.js` (Modify)
 
@@ -408,15 +419,15 @@ Add mandatory `syncReverseMode(video)` (clears `fightTimer`, `temporaryReleaseTi
 
 #### 5. `src/utils/event-manager.js` (Modify)
 
-In `handleRateChange`, return early when `video.vsc?.reverseActive === true`. In `handleKeydown`'s `else` branch (only when `!findMatchingBinding(event)`), intercept plain `Space` and `KeyK` (no Ctrl/Alt/Meta, skip `event.repeat`, test `this.keyOrigin(event)` against interactive controls `BUTTON`, `A`, `SELECT`, `SUMMARY`, `[role="button"]`), toggle `reverseController.togglePause()` on active reverse `<video>` targets, skip `observeUnhandledKey(event)`, and call `event.preventDefault()` + `event.stopImmediatePropagation()`.
+In `handleRateChange`, return early when `video.vsc?.reverseActive === true` (and guard when `logicalSpeed < 0`). Intercept `ArrowLeft`/`ArrowRight` (±5s), `KeyJ`/`KeyL` (±10s, routing `KeyJ` ahead of VSC's default `jump` binding when no marker is set), and plain `Space`/`KeyK` in `window` capture phase with `preventDefault()` + `stopImmediatePropagation()` when negative playback is active; invert skip direction when `reverseInvertSeekKeys !== false`.
 
 #### 6. `src/core/video-controller.js` (Modify)
 
-Assign `this.shadowController = window.VSC.ShadowDOMManager.getController(shadow)`. Initialize `this.logicalSpeed = this.video.playbackRate`, `this.reverseActive = false`, `this.reverseController = null`. Add `activateReverse(speed)` and `deactivateReverse(nextPositiveSpeed)` (returns `{ resumePos, wasPlaying }`). Guard `applyLifecycleSpeed`, `handleSeeking`, and `handleSeek` when `this.reverseActive === true`. Call `this.reverseController?.handleNavigation()` on `handleEmptied`/`handleMediaInit` and `this.reverseController?.destroy()` in `remove()`.
+Assign `this.shadowController = window.VSC.ShadowDOMManager.getController(shadow)`. Initialize `this.logicalSpeed = this.video.playbackRate`, `this.reverseActive = false`, `this.reverseController = null`. Add `activateReverse(speed)` and `deactivateReverse(nextPositiveSpeed)` (returns `{ resumePos, wasPlaying }`). Guard `applyLifecycleSpeed` (including when `logicalSpeed < 0`), `handleSeeking`, and `handleSeek` when `this.reverseActive === true`. Call `this.reverseController?.handleNavigation()` on `handleEmptied`/`handleMediaInit` and `this.reverseController?.destroy()` in `remove()`.
 
 #### 7. `src/core/action-handler.js` (Modify)
 
-Use `const currentSpeed = video.vsc.reverseActive ? video.vsc.logicalSpeed : video.playbackRate;` in `_adjustSpeedInternal` and `resetSpeed`. Compute `targetSpeed` via `computeLogicalTargetSpeed` with `reverseEnabled: video.tagName === 'VIDEO' && Boolean(this.config.settings.reverseEnabled)`. For `targetSpeed <= 0`: call `video.vsc.activateReverse?.(targetSpeed)` (lightweight zero-stop at `0.00` pauses native `<video>` without muting or spawning Worker/canvas, recording `wasPlaying` and `resumePos = video.currentTime`), `syncIndicator`, `acknowledgeUserSpeed` — never `noteUserSet`/`writeRate`/`persistAuthority`. For `targetSpeed > 0` when `reverseActive`: destructure `{ resumePos, wasPlaying } = video.vsc.deactivateReverse(targetSpeed)`, execute normal `USER_SET`, set `video.currentTime = resumePos` when `Number.isFinite(resumePos)` _before_ `video.play()?.catch(() => {})` if `wasPlaying`. Delegate `pause`, `seek`, `setMark`, `jumpToMark`, and `muted` (`toggleUserMute()`) when `reverseActive` (handling `zero-stop` directly). In `syncIndicator`, safely toggle `.vsc-reverse` / `.vsc-reverse-paused` and `data-vsc-reverse="true"|"paused"` (removed when `rate > 0`) on `video.vsc.shadowController ?? video.vsc.div?.shadowRoot?.querySelector?.('#controller')`, reading `video.vsc.reverseController?.isPaused?.()` without mutating `logicalSpeed`.
+Use `const currentSpeed = video.vsc.reverseActive ? video.vsc.logicalSpeed : video.playbackRate;` in `_adjustSpeedInternal` and `resetSpeed`. Compute `targetSpeed` via `computeLogicalTargetSpeed` with `reverseEnabled: video.tagName === 'VIDEO' && Boolean(this.config.settings.reverseEnabled)`. On crossing into negative speed, reset native `video.playbackRate = 1.0` via write-token (`suppressEchoPropagation: true`) before pausing native `<video>`. On exit back to positive, restore `video.muted`, set `video.playbackRate = targetSpeed`, sync `video.currentTime = resumePos`, and call `video.play()` (with `canplay` retry if `readyState < 3`) when `!userPaused && wasPlayingBeforeReverse`. Invert `seek()` (`Z`/`X`) when `logicalSpeed < 0 && reverseInvertSeekKeys !== false`.
 
 #### 8. `src/content/inject.js` (Modify)
 
@@ -424,11 +435,11 @@ Split controlled vs uncontrolled clamping in `VSC_SET_SPEED` / `VSC_ADJUST_SPEED
 
 #### 9. `src/ui/shadow-dom.js` (Modify)
 
-Add `#controller.vsc-reverse .draggable` (`width: auto; min-width: 2.8em; padding: 0 0.25em; color: #ff8a65;`) with `::before { content: '◀ '; font-size: 0.78em; opacity: 0.9; }` and `#controller.vsc-reverse-paused .draggable::before { content: '❚❚ '; }`.
+Style `#controller.vsc-reverse .draggable` (`#ff8a65`, `font-weight: 600`) with `◀ ` prefix and a subtle pulsing dot only while `.vsc-reverse-buffering` is active.
 
 #### 10. `src/ui/options/options.html` & `src/ui/options/options.js` (Modify)
 
-Add a "Reverse Playback" `<section>` inside `#panel-settings` with IDs matching preference keys: `reverseEnabled` (checkbox), `reverseZeroStop` (checkbox), `reverseAudioEnabled` (checkbox), `reverseMemoryBudgetMB` (`<input type="number" min="128" max="900" step="1">`). Validate `reverseMemoryBudgetMB` in `validate()` (rejecting non-numeric or outside `[128, 900]` with `#status` error), save, load, and restore defaults cleanly.
+Add a "Reverse Playback" `<section>` inside `#panel-settings` with IDs matching preference keys: `reverseEnabled`, `reverseZeroStop`, `reverseAudioEnabled`, `reverseInvertSeekKeys`, `reverseQualityMode` (`native` / `low-ram`), `reverseMemoryBudgetMB` (`128–1536`, default `768`), and `reverseDebugHud`. Validate `reverseMemoryBudgetMB` in `validate()`, save, load, and restore defaults cleanly.
 
 #### 11. `src/ui/popup/popup.html`, `src/ui/popup/popup.js`, `src/ui/popup/popup.css` (Modify)
 

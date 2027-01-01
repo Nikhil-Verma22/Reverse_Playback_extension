@@ -38,7 +38,10 @@ const RUNTIME_SETTINGS_KEYS = [
   'reverseEnabled',
   'reverseZeroStop',
   'reverseAudioEnabled',
+  'reverseInvertSeekKeys',
+  'reverseQualityMode',
   'reverseMemoryBudgetMB',
+  'reverseDebugHud',
 ];
 
 // --- Minimal test infrastructure ---

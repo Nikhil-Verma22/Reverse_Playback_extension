@@ -120,20 +120,26 @@ class ShadowDOMManager {
       #controller.vsc-reverse-paused .draggable {
         width: auto;
         min-width: 2.8em;
-        padding: 0 0.25em;
+        padding: 0 0.35em;
         color: #ff8a65;
+        font-weight: 600;
       }
 
       #controller.vsc-reverse .draggable::before {
         content: '◀ ';
         font-size: 0.78em;
-        opacity: 0.9;
+        opacity: 0.95;
       }
 
       #controller.vsc-reverse-paused .draggable::before {
         content: '❚❚ ';
         font-size: 0.72em;
-        opacity: 0.9;
+        opacity: 0.95;
+      }
+
+      @keyframes vsc-buf-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.28; }
       }
 
       #controller.vsc-reverse-buffering .draggable {
@@ -141,9 +147,9 @@ class ShadowDOMManager {
       }
 
       #controller.vsc-reverse-buffering .draggable::before {
-        content: '⋯ ';
-        font-size: 0.85em;
-        opacity: 0.95;
+        content: '● ';
+        font-size: 0.7em;
+        animation: vsc-buf-pulse 900ms ease-in-out infinite;
       }
       
       button {

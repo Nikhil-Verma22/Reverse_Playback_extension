@@ -740,9 +740,11 @@ describe('Live YouTube/Brave Regression Suite (Bugs 1-5)', () => {
     expect(player.querySelector('.ytp-scrubber-container').style.transform).toContain(
       'translateX('
     );
-    expect(player.querySelector('.ytp-pause-overlay').style.display).toBe('none');
-    expect(player.classList.contains('playing-mode')).toBe(true);
-    expect(player.querySelector('.ytp-play-button').getAttribute('aria-label')).toBe('Pause (k)');
+    expect(player.classList.contains('vsc-reverse-active')).toBe(true);
+    expect(player.querySelector('.ytp-play-button').classList.contains('vsc-reverse-playing')).toBe(
+      true
+    );
+    expect(player.querySelector('.ytp-pause-overlay').style.display).toBe('block'); // never mutated inline!
 
     // Clicking play/pause button toggles reverse instead of waking native playback
     player

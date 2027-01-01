@@ -26,7 +26,10 @@ const RUNTIME_KEYS = [
   'reverseEnabled',
   'reverseZeroStop',
   'reverseAudioEnabled',
+  'reverseInvertSeekKeys',
+  'reverseQualityMode',
   'reverseMemoryBudgetMB',
+  'reverseDebugHud',
   'lastSpeed',
 ];
 

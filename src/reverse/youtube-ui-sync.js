@@ -7,19 +7,55 @@
  *      and M:SS otherwise, throttled to ~8 Hz while actively playing.
  *   2. Scrubber progress (`.ytp-play-progress` scaleX & `.ytp-scrubber-container`
  *      translateX) plus capture-phase click/drag seeking routed to reverse engine.
- *   3. Play/Pause button (`.ytp-play-button` SVG path + aria-label/title +
- *      player `.playing-mode`/`.paused-mode` classes) and hides `.ytp-pause-overlay`,
- *      intercepting clicks on the button and video surface so they toggle reverse
- *      play/pause cleanly without waking native forward playback.
- *
- * Saves every mutated inline style, attribute, text, SVG path, and class flag
- * and restores them cleanly on `restore()`.
+ *   3. NON-DESTRUCTIVE Play/Pause button indicator: NEVER mutates YouTube's
+ *      internal `.ytp-play-button` `<svg>` / `<path>` DOM children or native
+ *      attributes. Instead overlays a pointer-transparent icon toggled strictly
+ *      via scoped classes (`vsc-reverse-playing` / `vsc-reverse-paused`), and
+ *      removes every class/element cleanly on `restore()` so stock YouTube UI
+ *      is 100% untouched.
+ *   4. Intercepts `.ytp-play-button` and single-click video surface events in
+ *      `window` capture phase so clicking always toggles reverse play/pause
+ *      without waking native forward playback or flashing YouTube's bezel.
  */
 
 import { REVERSE_DEFAULTS, formatMediaTime } from './constants.js';
 
-const PAUSE_ICON_PATH = 'M 12,26 16,26 16,10 12,10 z M 21,26 25,26 25,10 21,10 z';
-const PLAY_ICON_PATH = 'M 12,26 18.5,22 18.5,14 12,10 z M 18.5,22 25,18 25,18 18.5,14 z';
+const STYLE_ID = 'vsc-yt-reverse-ui-style';
+const OVERLAY_CLASS = 'vsc-yt-play-overlay';
+const PAUSE_SVG =
+  '<svg viewBox="0 0 36 36" width="100%" height="100%" aria-hidden="true"><path fill="#fff" d="M 12,26 16,26 16,10 12,10 z M 21,26 25,26 25,10 21,10 z"></path></svg>';
+const PLAY_SVG =
+  '<svg viewBox="0 0 36 36" width="100%" height="100%" aria-hidden="true"><path fill="#fff" d="M 12,26 18.5,22 18.5,14 12,10 z M 18.5,22 25,18 25,18 18.5,14 z"></path></svg>';
+
+const UI_CSS = `
+.ytp-play-button.vsc-reverse-playing,
+.ytp-play-button.vsc-reverse-paused {
+  position: relative !important;
+}
+.ytp-play-button.vsc-reverse-playing > svg,
+.ytp-play-button.vsc-reverse-paused > svg {
+  opacity: 0 !important;
+}
+.ytp-play-button .${OVERLAY_CLASS} {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.ytp-play-button.vsc-reverse-playing .${OVERLAY_CLASS} .vsc-icon-play,
+.ytp-play-button.vsc-reverse-paused .${OVERLAY_CLASS} .vsc-icon-pause {
+  display: none;
+}
+.vsc-reverse-active .ytp-pause-overlay-container,
+.vsc-reverse-active .ytp-pause-overlay {
+  display: none !important;
+}
+.vsc-reverse-active .ytp-bezel {
+  display: none !important;
+}
+`;
 
 function findYouTubePlayer(video) {
   if (!video || typeof video.closest !== 'function') {
@@ -29,7 +65,6 @@ function findYouTubePlayer(video) {
   if (!el) {
     return null;
   }
-  // Confirm YouTube chrome elements exist before touching DOM state.
   if (
     el.querySelector?.('.ytp-time-current') ||
     el.querySelector?.('.ytp-play-button') ||
@@ -60,6 +95,8 @@ export class YouTubeUiSync {
     this.lastUiSyncAt = 0;
 
     this._saved = null;
+    this._playOverlay = null;
+    this._styleEl = null;
     this._onClick = null;
     this._onPointerDown = null;
     this._onPointerMove = null;
@@ -70,6 +107,54 @@ export class YouTubeUiSync {
 
   isYouTube() {
     return Boolean(this.player);
+  }
+
+  _ensureStyle() {
+    const doc = this.video?.ownerDocument;
+    if (!doc || !doc.head) {
+      return;
+    }
+    let style = doc.getElementById?.(STYLE_ID);
+    if (!style) {
+      style = doc.createElement('style');
+      style.id = STYLE_ID;
+      style.textContent = UI_CSS;
+      doc.head.appendChild(style);
+    }
+    this._styleEl = style;
+  }
+
+  _ensurePlayOverlay(playBtn) {
+    if (!playBtn || this._playOverlay) {
+      return;
+    }
+    const existing = playBtn.querySelector?.(`.${OVERLAY_CLASS}`);
+    if (existing) {
+      this._playOverlay = existing;
+      return;
+    }
+    const doc = this.video?.ownerDocument;
+    if (!doc) {
+      return;
+    }
+    const overlay = doc.createElement('span');
+    overlay.className = OVERLAY_CLASS;
+    overlay.setAttribute('aria-hidden', 'true');
+
+    const pauseSpan = doc.createElement('span');
+    pauseSpan.className = 'vsc-icon-pause';
+    pauseSpan.style.cssText = 'display:inline-flex;width:100%;height:100%;';
+    pauseSpan.innerHTML = PAUSE_SVG;
+
+    const playSpan = doc.createElement('span');
+    playSpan.className = 'vsc-icon-play';
+    playSpan.style.cssText = 'display:inline-flex;width:100%;height:100%;';
+    playSpan.innerHTML = PLAY_SVG;
+
+    overlay.appendChild(pauseSpan);
+    overlay.appendChild(playSpan);
+    playBtn.appendChild(overlay);
+    this._playOverlay = overlay;
   }
 
   attach() {
@@ -86,11 +171,6 @@ export class YouTubeUiSync {
       p.querySelector?.('.ytp-progress-bar-container') ||
       null;
     const playBtn = p.querySelector?.('.ytp-play-button') || null;
-    const playPath = playBtn?.querySelector?.('svg path') || null;
-    const pauseOverlay =
-      p.querySelector?.('.ytp-pause-overlay-container') ||
-      p.querySelector?.('.ytp-pause-overlay') ||
-      null;
 
     this._saved = {
       timeEl,
@@ -101,16 +181,11 @@ export class YouTubeUiSync {
       scrubberTransform: scrubberEl ? scrubberEl.style.transform : '',
       barEl,
       playBtn,
-      ariaLabel: playBtn ? playBtn.getAttribute('aria-label') : null,
-      title: playBtn ? playBtn.getAttribute('title') : null,
-      dataTitle: playBtn ? playBtn.getAttribute('data-title-no-tooltip') : null,
-      playPath,
-      pathD: playPath ? playPath.getAttribute('d') : null,
-      pauseOverlay,
-      pauseOverlayDisplay: pauseOverlay ? pauseOverlay.style.display : '',
-      hadPlayingMode: p.classList?.contains('playing-mode') ?? false,
-      hadPausedMode: p.classList?.contains('paused-mode') ?? false,
     };
+
+    this._ensureStyle();
+    this._ensurePlayOverlay(playBtn);
+    p.classList?.add('vsc-reverse-active');
 
     const seekFromEvent = (event, dedupe = false) => {
       const targetBar = this._saved?.barEl;
@@ -139,18 +214,21 @@ export class YouTubeUiSync {
       this.onSeek?.(targetSec);
     };
 
+    const isInsidePlayer = (target) =>
+      target && (target === p || (typeof p.contains === 'function' && p.contains(target)));
+
     this._onClick = (event) => {
       if (!this.active) {
         return;
       }
       const target = event.target;
-      if (!target || typeof target.closest !== 'function') {
+      if (!target || typeof target.closest !== 'function' || !isInsidePlayer(target)) {
         return;
       }
-      // Never intercept settings menu, quality selector, volume, captions, end-screen, ads, or fullscreen.
+      // Never intercept settings menu, quality selector, volume, captions, end-screen, ads, fullscreen, inputs, or our controller.
       if (
         target.closest(
-          '.ytp-settings-menu, .ytp-popup, .ytp-settings-button, .ytp-mute-button, .ytp-volume-panel, .ytp-fullscreen-button, .ytp-subtitles-button, .ytp-size-button, .ytp-miniplayer-button, .ytp-next-button, .ytp-prev-button, .ytp-ce-element, .ytp-cards-teaser, .ytp-ad-skip-button, .ytp-endscreen-content, vsc-controller'
+          '.ytp-settings-menu, .ytp-popup, .ytp-settings-button, .ytp-mute-button, .ytp-volume-panel, .ytp-fullscreen-button, .ytp-subtitles-button, .ytp-size-button, .ytp-miniplayer-button, .ytp-next-button, .ytp-prev-button, .ytp-ce-element, .ytp-cards-teaser, .ytp-ad-skip-button, .ytp-endscreen-content, .ytp-chrome-bottom a, .ytp-autonav-toggle-button, input, textarea, [contenteditable="true"], vsc-controller'
         )
       ) {
         return;
@@ -171,6 +249,10 @@ export class YouTubeUiSync {
         seekFromEvent(event, false);
         return;
       }
+      // Allow double-click fullscreen to pass through undisturbed.
+      if (event.detail >= 2) {
+        return;
+      }
       if (
         target === this.video ||
         target.classList?.contains('vsc-reverse-canvas') ||
@@ -187,7 +269,10 @@ export class YouTubeUiSync {
         return;
       }
       const target = event.target;
-      if (target?.closest?.('.ytp-progress-bar, .ytp-progress-bar-container')) {
+      if (
+        isInsidePlayer(target) &&
+        target?.closest?.('.ytp-progress-bar, .ytp-progress-bar-container')
+      ) {
         this.draggingScrubber = true;
         this._suppressNextBarClick = true;
         this._lastSeekSec = NaN;
@@ -226,8 +311,9 @@ export class YouTubeUiSync {
       this._suppressNextBarClick = false;
     };
 
-    p.addEventListener('click', this._onClick, true);
-    p.addEventListener('pointerdown', this._onPointerDown, true);
+    // Use window capture phase so our handlers fire BEFORE YouTube's own player listeners.
+    window.addEventListener('click', this._onClick, true);
+    window.addEventListener('pointerdown', this._onPointerDown, true);
     window.addEventListener('pointermove', this._onPointerMove, true);
     window.addEventListener('pointerup', this._onPointerUp, true);
     window.addEventListener('pointercancel', this._onPointerCancel, true);
@@ -235,7 +321,7 @@ export class YouTubeUiSync {
   }
 
   /**
-   * Update timestamp, scrubber, and play/pause state from live reverse playback.
+   * Update timestamp, scrubber, and non-destructive play/pause overlay state.
    * @param {number} ptsSec
    * @param {boolean} isPlayingReverse - True when actively reversing (not user-paused / at-start)
    * @param {boolean} [force=false] - Bypass ~8 Hz throttle (used on pause/seek/enter/reach-start)
@@ -272,32 +358,10 @@ export class YouTubeUiSync {
       }
     }
 
-    if (s.pauseOverlay) {
-      s.pauseOverlay.style.display = 'none';
-    }
-
-    if (this.player?.classList) {
-      this.player.classList.toggle('playing-mode', isPlayingReverse);
-      this.player.classList.toggle('paused-mode', !isPlayingReverse);
-    }
-
-    if (s.playBtn) {
-      const label = isPlayingReverse ? 'Pause (k)' : 'Play (k)';
-      if (s.playBtn.getAttribute('aria-label') !== label) {
-        s.playBtn.setAttribute('aria-label', label);
-      }
-      if (s.playBtn.getAttribute('title') !== label) {
-        s.playBtn.setAttribute('title', label);
-      }
-      if (s.playBtn.hasAttribute?.('data-title-no-tooltip')) {
-        s.playBtn.setAttribute('data-title-no-tooltip', label);
-      }
-      if (s.playPath) {
-        const targetD = isPlayingReverse ? PAUSE_ICON_PATH : PLAY_ICON_PATH;
-        if (s.playPath.getAttribute('d') !== targetD) {
-          s.playPath.setAttribute('d', targetD);
-        }
-      }
+    // Non-destructive class toggle on .ytp-play-button — NEVER touch SVG paths or native attrs!
+    if (s.playBtn?.classList) {
+      s.playBtn.classList.toggle('vsc-reverse-playing', Boolean(isPlayingReverse));
+      s.playBtn.classList.toggle('vsc-reverse-paused', !isPlayingReverse);
     }
   }
 
@@ -307,14 +371,14 @@ export class YouTubeUiSync {
     }
     this.active = false;
     this.draggingScrubber = false;
+    this._suppressNextBarClick = false;
+    this._lastSeekSec = NaN;
 
-    if (this.player) {
-      if (this._onClick) {
-        this.player.removeEventListener('click', this._onClick, true);
-      }
-      if (this._onPointerDown) {
-        this.player.removeEventListener('pointerdown', this._onPointerDown, true);
-      }
+    if (this._onClick) {
+      window.removeEventListener('click', this._onClick, true);
+    }
+    if (this._onPointerDown) {
+      window.removeEventListener('pointerdown', this._onPointerDown, true);
     }
     if (this._onPointerMove) {
       window.removeEventListener('pointermove', this._onPointerMove, true);
@@ -322,10 +386,23 @@ export class YouTubeUiSync {
     if (this._onPointerUp) {
       window.removeEventListener('pointerup', this._onPointerUp, true);
     }
+    if (this._onPointerCancel) {
+      window.removeEventListener('pointercancel', this._onPointerCancel, true);
+    }
+    if (this._onWindowBlur) {
+      window.removeEventListener('blur', this._onWindowBlur);
+    }
     this._onClick = null;
     this._onPointerDown = null;
     this._onPointerMove = null;
     this._onPointerUp = null;
+    this._onPointerCancel = null;
+    this._onWindowBlur = null;
+
+    if (this._playOverlay) {
+      this._playOverlay.remove?.();
+      this._playOverlay = null;
+    }
 
     const s = this._saved;
     this._saved = null;
@@ -333,6 +410,10 @@ export class YouTubeUiSync {
       return;
     }
 
+    this.player.classList?.remove('vsc-reverse-active');
+    if (s.playBtn?.classList) {
+      s.playBtn.classList.remove('vsc-reverse-playing', 'vsc-reverse-paused');
+    }
     if (s.timeEl && s.timeText !== null) {
       s.timeEl.textContent = s.timeText;
     }
@@ -341,31 +422,6 @@ export class YouTubeUiSync {
     }
     if (s.scrubberEl) {
       s.scrubberEl.style.transform = s.scrubberTransform;
-    }
-    if (s.pauseOverlay) {
-      s.pauseOverlay.style.display = s.pauseOverlayDisplay;
-    }
-    if (this.player.classList) {
-      this.player.classList.toggle('playing-mode', s.hadPlayingMode);
-      this.player.classList.toggle('paused-mode', s.hadPausedMode);
-    }
-    if (s.playBtn) {
-      if (s.ariaLabel === null) {
-        s.playBtn.removeAttribute('aria-label');
-      } else {
-        s.playBtn.setAttribute('aria-label', s.ariaLabel);
-      }
-      if (s.title === null) {
-        s.playBtn.removeAttribute('title');
-      } else {
-        s.playBtn.setAttribute('title', s.title);
-      }
-      if (s.dataTitle !== null) {
-        s.playBtn.setAttribute('data-title-no-tooltip', s.dataTitle);
-      }
-      if (s.playPath && s.pathD !== null) {
-        s.playPath.setAttribute('d', s.pathD);
-      }
     }
   }
 }

@@ -191,7 +191,7 @@ describe('Phase 2 Hardening Regressions', () => {
     expect(store.segments.has(mediaB.segSeq)).toBe(true);
   });
 
-  it('YouTubeUiSync shows explicit PLAY icon when paused after entering while playing and deduplicates bar click seek', () => {
+  it('YouTubeUiSync uses non-destructive overlay classes (never mutates YouTube SVG DOM) and deduplicates bar click seek', () => {
     const player = document.createElement('div');
     player.className = 'html5-video-player playing-mode';
     const video = document.createElement('video');
@@ -201,6 +201,7 @@ describe('Phase 2 Hardening Regressions', () => {
     bar.getBoundingClientRect = () => ({ left: 0, width: 100, top: 0, height: 10 });
     const btn = document.createElement('button');
     btn.className = 'ytp-play-button';
+    btn.setAttribute('aria-label', 'Pause (k)');
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     const pauseD = 'M 12,26 16,26 16,10 12,10 z M 21,26 25,26 25,10 21,10 z';
@@ -210,12 +211,17 @@ describe('Phase 2 Hardening Regressions', () => {
     player.append(video, bar, btn);
     document.body.appendChild(player);
 
+    const originalSvgHtml = svg.outerHTML;
     const onSeek = vi.fn();
     const ui = new YouTubeUiSync(video, { onSeek, onTogglePause: vi.fn() });
     ui.attach();
     ui.sync(50, false, true);
-    expect(pathEl.getAttribute('d')).not.toBe(pauseD);
-    expect(btn.getAttribute('aria-label')).toBe('Play (k)');
+    expect(btn.classList.contains('vsc-reverse-paused')).toBe(true);
+    expect(btn.classList.contains('vsc-reverse-playing')).toBe(false);
+    // YouTube's internal SVG & attributes must remain 100% untouched!
+    expect(pathEl.getAttribute('d')).toBe(pauseD);
+    expect(svg.outerHTML).toBe(originalSvgHtml);
+    expect(btn.getAttribute('aria-label')).toBe('Pause (k)');
 
     // pointerdown -> pointerup -> click at same position should fire exactly 1 seek
     bar.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 25 }));
@@ -225,7 +231,10 @@ describe('Phase 2 Hardening Regressions', () => {
     expect(onSeek).toHaveBeenCalledWith(25);
 
     ui.restore();
-    expect(pathEl.getAttribute('d')).toBe(pauseD);
+    expect(btn.classList.contains('vsc-reverse-paused')).toBe(false);
+    expect(btn.classList.contains('vsc-reverse-playing')).toBe(false);
+    expect(btn.querySelector('.vsc-yt-play-overlay')).toBeNull();
+    expect(svg.outerHTML).toBe(originalSvgHtml);
     player.remove();
   });
 

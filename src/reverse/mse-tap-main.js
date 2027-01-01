@@ -17,9 +17,11 @@
   }
 
   const CHANNEL = 'vsc-reverse';
-  const PRE_HANDSHAKE_MAX_BYTES = 32 * 1024 * 1024;
+  const PRE_HANDSHAKE_MAX_BYTES_1080P = 48 * 1024 * 1024;
+  const PRE_HANDSHAKE_MAX_BYTES_4K = 160 * 1024 * 1024;
   const PRE_HANDSHAKE_INIT_MAX_BYTES = 8 * 1024 * 1024;
   const MAX_URL_MAPPINGS = 16;
+  let preHandshakeMaxBytes = PRE_HANDSHAKE_MAX_BYTES_1080P;
 
   let disabled = false;
   let nextSourceId = 1;
@@ -229,7 +231,7 @@
   }
 
   function evictPreHandshake(state) {
-    while (state.mediaBytes + state.initBytes > PRE_HANDSHAKE_MAX_BYTES && state.queue.length > 0) {
+    while (state.mediaBytes + state.initBytes > preHandshakeMaxBytes && state.queue.length > 0) {
       const idx = state.queue.findIndex((item) => !item.isInit);
       if (idx === -1) {
         break;
@@ -252,6 +254,14 @@
     // exiting reverse (+1x) and re-entering (-1x) replays init + recent GOPs
     // seamlessly into the next Tier 1 Worker without degrading to Tier 2.
     if (entry.type === 'append' && entry.bytes) {
+      if (
+        !entry.isInit &&
+        entry.kind === 'video' &&
+        entry.bytes.byteLength >= 2 * 1024 * 1024 &&
+        preHandshakeMaxBytes < PRE_HANDSHAKE_MAX_BYTES_4K
+      ) {
+        preHandshakeMaxBytes = PRE_HANDSHAKE_MAX_BYTES_4K;
+      }
       if (entry.isInit) {
         state.initBytes += entry.bytes.byteLength;
       } else {
@@ -775,6 +785,10 @@
         state.port = null;
       }
     },
+    setHighResBudget: (isHighRes) => {
+      preHandshakeMaxBytes = isHighRes ? PRE_HANDSHAKE_MAX_BYTES_4K : PRE_HANDSHAKE_MAX_BYTES_1080P;
+    },
+    getPreHandshakeMaxBytes: () => preHandshakeMaxBytes,
   };
 
   Object.defineProperty(window, '__vscMseTap', {

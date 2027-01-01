@@ -51,10 +51,14 @@ function readLogLevel(value) {
   return Object.values(LOG_LEVELS).includes(level) ? level : undefined;
 }
 
-/** Clamped integer memory budget in MiB [128, 900]. */
+/** Clamped integer memory budget in MiB [128, 1536]. */
 function readMemoryBudgetMB(value) {
   const n = readNumber(value);
-  return n === undefined ? undefined : Math.min(900, Math.max(128, Math.round(n)));
+  return n === undefined ? undefined : Math.min(1536, Math.max(128, Math.round(n)));
+}
+
+function readQualityMode(value) {
+  return value === 'saver' || value === 'native' ? value : undefined;
 }
 
 /** The binding fields the page script reads. Options-page metadata stays out. */
@@ -132,7 +136,10 @@ const PREFERENCES = Object.freeze({
   reverseEnabled: preference(true, readBoolean),
   reverseZeroStop: preference(false, readBoolean),
   reverseAudioEnabled: preference(true, readBoolean),
-  reverseMemoryBudgetMB: preference(512, readMemoryBudgetMB),
+  reverseInvertSeekKeys: preference(true, readBoolean),
+  reverseQualityMode: preference('native', readQualityMode),
+  reverseMemoryBudgetMB: preference(768, readMemoryBudgetMB),
+  reverseDebugHud: preference(false, readBoolean),
 });
 
 /** The default of every runtime preference. The stored defaults build on it. */

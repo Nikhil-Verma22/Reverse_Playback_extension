@@ -104,7 +104,12 @@ class VideoController {
    * @private
    */
   applyLifecycleSpeed(eventType) {
-    if (this.video.vsc !== this || !this.actionHandler || this.reverseActive) {
+    if (
+      this.video.vsc !== this ||
+      !this.actionHandler ||
+      this.reverseActive ||
+      this.logicalSpeed < 0
+    ) {
       return;
     }
 

@@ -113,6 +113,32 @@ export class ReverseController {
     this._destroyed = false;
   }
 
+  _getVideoKey() {
+    try {
+      const loc = typeof window !== 'undefined' ? window.location : null;
+      if (!loc) {
+        return '';
+      }
+      const sp = new URLSearchParams(loc.search || '');
+      const v = sp.get('v');
+      if (v) {
+        return `${loc.origin}${loc.pathname}?v=${v}`;
+      }
+      return `${loc.origin}${loc.pathname}${loc.search}`;
+    } catch {
+      return '';
+    }
+  }
+
+  _pauseNativeVideo() {
+    this.enginePausedNative = true;
+    try {
+      this.video.pause?.();
+    } catch {
+      // ignore
+    }
+  }
+
   _writeNativeMuted(muted) {
     this._writingMuted = true;
     try {
@@ -137,9 +163,11 @@ export class ReverseController {
       this.playheadSec = Number.isFinite(this.video.currentTime)
         ? Math.max(0, this.video.currentTime)
         : 0;
-      this.wasPlayingBeforeReverse = !this.video.paused;
+      this.wasPlayingBeforeReverse =
+        (!this.video.paused || this.enginePausedNative) && !this.userPaused;
       this.savedMuted = Boolean(this.video.muted);
       this.userPaused = false;
+      this.activeVideoKey = this._getVideoKey();
       this._attachVisibilityListener();
     }
 
@@ -153,7 +181,7 @@ export class ReverseController {
       if (this.mainPort) {
         this.mainPort.postMessage({ type: 'pause' });
       }
-      this.video.pause?.();
+      this._pauseNativeVideo();
       this.mode = REVERSE_MODES.ZERO_STOP;
       this.buffering = false;
       this.uiSync?.sync(this.playheadSec, false, true);
@@ -175,7 +203,7 @@ export class ReverseController {
 
     // Leaving zero-stop or entering negative playback: ensure muted & paused natively.
     this._writeNativeMuted(true);
-    this.video.pause?.();
+    this._pauseNativeVideo();
     this.uiSync?.attach();
     this.uiSync?.sync(this.playheadSec, !this.userPaused, true);
 
@@ -235,6 +263,8 @@ export class ReverseController {
     this._hideTier1OverlayAndPause();
     this._closeTopLevelAudio();
     this._clearSwitchWait();
+    this._clearSourceSwapWait();
+    this._removeHudElements();
     this.uiSync?.restore();
     this._detachVisibilityListener();
 
@@ -242,8 +272,11 @@ export class ReverseController {
     this.mode = REVERSE_MODES.INACTIVE;
     this.speed = 1.0;
     this.userPaused = false;
+    this.enginePausedNative = false;
     this.buffering = false;
     this.qualitySwitching = false;
+    this._savedQualitySwitch = null;
+    this.activeVideoKey = null;
     this.pendingNudge = false;
     this._awaitingAudioFlush = false;
     this._updateDiag();
@@ -273,6 +306,7 @@ export class ReverseController {
         }
         this.mainPort?.postMessage({ type: 'resume' });
       }
+      this._showPauseBezel(this.userPaused);
       this.uiSync?.sync(this.playheadSec, !this.userPaused, true);
       this._syncBadge();
       this._updateDiag();
@@ -286,6 +320,7 @@ export class ReverseController {
       this._flushTopLevelAudio();
       this.mainPort?.postMessage({ type: 'pause' });
       this._syncVideoCurrentTime(this.playheadSec);
+      this._showPauseBezel(true);
       this.uiSync?.sync(this.playheadSec, false, true);
       this._syncBadge();
       this._updateDiag();
@@ -300,6 +335,7 @@ export class ReverseController {
       }
       this.mainPort?.postMessage({ type: 'resume' });
       this._startTier1Raf();
+      this._showPauseBezel(false);
       this.uiSync?.sync(this.playheadSec, true, true);
       this._syncBadge();
       this._updateDiag();
@@ -311,6 +347,7 @@ export class ReverseController {
       this.mode = REVERSE_MODES.TIER2_PAUSED;
       this.seekFallback.pause();
       this._syncVideoCurrentTime(this.playheadSec);
+      this._showPauseBezel(true);
       this.uiSync?.sync(this.playheadSec, false, true);
       this._syncBadge();
       this._updateDiag();
@@ -321,6 +358,7 @@ export class ReverseController {
       this.userPaused = false;
       this.mode = REVERSE_MODES.TIER2_PLAYING;
       this.seekFallback.resume();
+      this._showPauseBezel(false);
       this.uiSync?.sync(this.playheadSec, true, true);
       this._syncBadge();
       this._updateDiag();
@@ -349,21 +387,29 @@ export class ReverseController {
   }
 
   /**
-   * Seek relative to active reverse playhead (Z/X shortcuts).
+   * Seek relative to active reverse playhead (Arrow/J/L/Z/X shortcuts).
    * @param {number} deltaSec
+   * @param {string} [hudLabel]
    */
-  seekRelative(deltaSec) {
-    this.seekTo(this.playheadSec + deltaSec);
+  seekRelative(deltaSec, hudLabel = null) {
+    this.seekTo(this.playheadSec + deltaSec, hudLabel);
   }
 
   /**
    * Seek to an absolute time in seconds while reverse-active.
    * @param {number} targetSec
+   * @param {string} [hudLabel]
    */
-  seekTo(targetSec) {
+  seekTo(targetSec, hudLabel = null) {
     const duration = Number.isFinite(this.video.duration) ? this.video.duration : Infinity;
     const clamped = Math.max(0, Math.min(duration, targetSec));
     this.playheadSec = clamped;
+    this._seekEpoch += 1;
+    const mySeekEpoch = this._seekEpoch;
+
+    if (hudLabel) {
+      this._showSkipHud(hudLabel);
+    }
 
     if (this.mode === REVERSE_MODES.ZERO_STOP) {
       try {
@@ -382,13 +428,13 @@ export class ReverseController {
       this._clearNudgeState();
       this._flushTopLevelAudio();
       this._awaitingAudioFlush = true;
-      this.mainPort?.postMessage({ type: 'seek', timeSec: clamped });
-      this._syncVideoCurrentTime(clamped);
+      this.mainPort?.postMessage({ type: 'seek', timeSec: clamped, seekEpoch: mySeekEpoch });
       this.uiSync?.sync(clamped, !this.userPaused && clamped > 0, true);
       if (clamped <= 0) {
         this.mode = REVERSE_MODES.AT_START;
         this.userPaused = true;
         this._stopTier1Loop();
+        this._syncVideoCurrentTime(0);
         this._syncBadge();
       }
       this._updateDiag();
@@ -433,13 +479,101 @@ export class ReverseController {
     if (this.mode === REVERSE_MODES.INACTIVE) {
       return;
     }
+    const currentVideoKey = this._getVideoKey();
+    if (this.activeVideoKey && currentVideoKey && currentVideoKey !== this.activeVideoKey) {
+      this.handleNavigation();
+      return;
+    }
     const tap = typeof window !== 'undefined' ? window.__vscMseTap : null;
     const currentSourceId = tap?.getSourceIdForVideo?.(this.video) || null;
     if (this.sourceId && currentSourceId === this.sourceId && this.mainPort) {
       this._enterQualitySwitchPause();
       return;
     }
+    // Same YouTube video URL/ID with a MediaSource swap or track reload (quality change):
+    // preserve negative logicalSpeed and auto-resume instead of resetting to 0.10!
+    if (
+      this.speed < 0 &&
+      this.activeVideoKey &&
+      currentVideoKey &&
+      currentVideoKey === this.activeVideoKey
+    ) {
+      this._enterSourceSwapQualitySwitch();
+      return;
+    }
     this.handleNavigation();
+  }
+
+  _enterSourceSwapQualitySwitch() {
+    this._savedQualitySwitch = {
+      targetSpeed: this.speed,
+      resumePts: this.playheadSec,
+      wasPaused: this.userPaused,
+    };
+    this.qualitySwitching = true;
+    this.buffering = true;
+    this._teardownTier1Session();
+    this._flushTopLevelAudio();
+    this.qualitySwitching = true;
+    this.buffering = true;
+    this._syncBadge();
+    this._updateDiag();
+
+    this._clearSourceSwapWait();
+    const attemptResume = () => {
+      if (this._destroyed || this.mode === REVERSE_MODES.INACTIVE || !this._savedQualitySwitch) {
+        return;
+      }
+      const tap = typeof window !== 'undefined' ? window.__vscMseTap : null;
+      const newSourceId = tap?.getSourceIdForVideo?.(this.video) || null;
+      const readyState = this.video.readyState ?? 0;
+      if (newSourceId && readyState >= 2) {
+        const saved = this._savedQualitySwitch;
+        this._savedQualitySwitch = null;
+        this._clearSourceSwapWait();
+        this.playheadSec = saved.resumePts;
+        this.speed = saved.targetSpeed;
+        this.userPaused = saved.wasPaused;
+        this.qualitySwitching = false;
+        this.buffering = false;
+        this._startPreferredTier(saved.targetSpeed);
+        this._syncBadge();
+        this._updateDiag();
+      }
+    };
+    const onCanPlay = () => attemptResume();
+    this._sourceSwapCanPlayHandler = onCanPlay;
+    this.video.addEventListener?.('canplay', onCanPlay);
+    this.video.addEventListener?.('loadeddata', onCanPlay);
+    let ticks = 0;
+    this._sourceSwapRetryTimer = setInterval(() => {
+      ticks += 1;
+      attemptResume();
+      if (ticks >= 40) {
+        const saved = this._savedQualitySwitch;
+        this._savedQualitySwitch = null;
+        this._clearSourceSwapWait();
+        this.qualitySwitching = false;
+        this.buffering = false;
+        if (saved && !this._destroyed && this.mode !== REVERSE_MODES.INACTIVE) {
+          this._startPreferredTier(saved.targetSpeed);
+        }
+        this._syncBadge();
+        this._updateDiag();
+      }
+    }, 100);
+  }
+
+  _clearSourceSwapWait() {
+    if (this._sourceSwapRetryTimer !== null) {
+      clearInterval(this._sourceSwapRetryTimer);
+      this._sourceSwapRetryTimer = null;
+    }
+    if (this._sourceSwapCanPlayHandler) {
+      this.video.removeEventListener?.('canplay', this._sourceSwapCanPlayHandler);
+      this.video.removeEventListener?.('loadeddata', this._sourceSwapCanPlayHandler);
+      this._sourceSwapCanPlayHandler = null;
+    }
   }
 
   /**
@@ -451,6 +585,8 @@ export class ReverseController {
     this._teardownTier1Session();
     this._closeTopLevelAudio();
     this._clearSwitchWait();
+    this._clearSourceSwapWait();
+    this._removeHudElements();
     this.seekFallback.stop();
     this.uiSync?.restore();
     this._detachVisibilityListener();
@@ -458,10 +594,19 @@ export class ReverseController {
     this.mode = REVERSE_MODES.INACTIVE;
     this.speed = 1.0;
     this.userPaused = false;
+    this.enginePausedNative = false;
     this.buffering = false;
     this.qualitySwitching = false;
+    this._savedQualitySwitch = null;
+    this.activeVideoKey = null;
     this.pendingNudge = false;
     this.fallbackReason = null;
+    this.sourceWidth = 0;
+    this.sourceHeight = 0;
+    this.decodedWidth = 0;
+    this.decodedHeight = 0;
+    this.colorMatrix = null;
+    this.decodePath = null;
 
     if (wasActive) {
       this.video.muted = savedMuted;
@@ -516,6 +661,13 @@ export class ReverseController {
       compressedBytes: 0,
       nv12Bytes: 0,
       scaleFactor: 1,
+      sourceWidth: this.sourceWidth,
+      sourceHeight: this.sourceHeight,
+      decodedWidth: this.decodedWidth,
+      decodedHeight: this.decodedHeight,
+      colorMatrix: this.colorMatrix,
+      decodePath: this.decodePath,
+      audioQueuedSec: Number(this._getAudioQueuedSec().toFixed(3)),
       drops: 0,
       stalls: 0,
       codec: null,
@@ -533,6 +685,7 @@ export class ReverseController {
           ...base,
           ...this.tier1Stats,
           mode: this.mode,
+          ptsSec: this.playheadSec,
           fallbackReason: this.fallbackReason,
           pendingNudge: this.pendingNudge,
           buffering: this.buffering || Boolean(this.tier1Stats.buffering),
@@ -544,6 +697,13 @@ export class ReverseController {
                 ? 'buffering'
                 : 'ok',
           bufferedRange,
+          sourceWidth: this.tier1Stats.sourceWidth || this.sourceWidth,
+          sourceHeight: this.tier1Stats.sourceHeight || this.sourceHeight,
+          decodedWidth: this.tier1Stats.decodedWidth || this.decodedWidth,
+          decodedHeight: this.tier1Stats.decodedHeight || this.decodedHeight,
+          colorMatrix: this.tier1Stats.colorMatrix || this.colorMatrix,
+          decodePath: this.tier1Stats.decodePath || this.decodePath,
+          audioQueuedSec: Number(this._getAudioQueuedSec().toFixed(3)),
           audioContextState: this._audioCtx?.state || 'closed',
           playedAudioBlocks: this.playedAudioBlocks,
           audioTrackCaptured:
@@ -562,19 +722,30 @@ export class ReverseController {
     window.__vscReverseDiag = {
       tier: t.activeTier,
       mode: t.mode,
+      speed: t.speed,
       audioTrackCaptured: t.audioTrackCaptured,
       audioCodec: t.audioCodec,
       audioError: t.audioError,
       audioContextState: t.audioContextState,
+      audioQueuedSec: t.audioQueuedSec,
       decodedAudioBlocks: t.decodedAudioBlocks,
       playedAudioBlocks: t.playedAudioBlocks,
       videoCodec: t.videoCodec || t.codec,
+      sourceWidth: t.sourceWidth,
+      sourceHeight: t.sourceHeight,
+      decodedWidth: t.decodedWidth,
+      decodedHeight: t.decodedHeight,
+      scaleFactor: t.scaleFactor,
+      colorMatrix: t.colorMatrix,
+      decodePath: t.decodePath,
       bufferedRange: t.bufferedRange,
       stallState: t.stallState,
       ptsSec: Number(t.ptsSec.toFixed(3)),
       qualitySwitching: t.qualitySwitching,
       pendingNudge: t.pendingNudge,
+      fps: t.fps,
     };
+    this._updateDebugHud(t);
   }
 
   _wantsReverseAudio(speed = this.speed) {
@@ -654,18 +825,36 @@ export class ReverseController {
     }
   }
 
-  _getCurrentAudioAnchor() {
+  _getAudioQueuedSec() {
     const ctx = this._audioCtx;
     if (!ctx || ctx.state !== 'running' || this._audioSchedule.length === 0) {
-      return null;
+      return 0;
     }
     const t = ctx.currentTime;
     while (this._audioSchedule.length > 0 && this._audioSchedule[0].endCtxTime < t - 0.05) {
       this._audioSchedule.shift();
     }
+    const last = this._audioSchedule[this._audioSchedule.length - 1];
+    return last ? Math.max(0, last.endCtxTime - t) : 0;
+  }
+
+  _getCurrentAudioAnchor() {
+    const ctx = this._audioCtx;
+    if (!ctx || ctx.state !== 'running') {
+      return null;
+    }
+    const t = ctx.currentTime;
+    const queuedSec = this._getAudioQueuedSec();
     const entry = this._audioSchedule.find((e) => t >= e.startCtxTime && t <= e.endCtxTime);
     if (!entry) {
-      return null;
+      return {
+        epoch: this._audioEpoch,
+        mediaTimeSec: this.playheadSec,
+        contextTime: t,
+        effectiveRate: 0,
+        starved: true,
+        audioQueuedSec: queuedSec,
+      };
     }
     const elapsedCtx = t - entry.startCtxTime;
     const mediaSec = entry.endMediaTimeUs / 1e6 - elapsedCtx * entry.rate;
@@ -675,6 +864,7 @@ export class ReverseController {
       contextTime: t,
       effectiveRate: -entry.rate,
       starved: false,
+      audioQueuedSec: queuedSec,
     };
   }
 
@@ -688,8 +878,19 @@ export class ReverseController {
     ) {
       return;
     }
-    if (this._awaitingAudioFlush) {
+    if (Number.isFinite(msg.seekEpoch) && msg.seekEpoch < this._seekEpoch) {
       return;
+    }
+    if (this._awaitingAudioFlush) {
+      if (
+        Number.isFinite(msg.seekEpoch) &&
+        msg.seekEpoch === this._seekEpoch &&
+        msg.epoch > this._audioEpoch
+      ) {
+        this._awaitingAudioFlush = false;
+      } else {
+        return;
+      }
     }
     if (msg.epoch < this._audioEpoch) {
       return;
@@ -997,9 +1198,28 @@ export class ReverseController {
     const dpr = window.devicePixelRatio || 1;
     const viewportW = Math.max(1, Math.round(rect.width));
     const viewportH = Math.max(1, Math.round(rect.height));
-    canvas.width = Math.max(1, Math.round(viewportW * dpr));
-    canvas.height = Math.max(1, Math.round(viewportH * dpr));
+    const nativeW = this.video.videoWidth || 0;
+    const nativeH = this.video.videoHeight || 0;
+    canvas.width = nativeW > 0 ? nativeW : Math.max(1, Math.round(viewportW * dpr));
+    canvas.height = nativeH > 0 ? nativeH : Math.max(1, Math.round(viewportH * dpr));
     this._bitmapCtx = bitmapCtx;
+    // Instant snapshot of current native <video> frame (eliminates black flash on entry)
+    if (
+      nativeW > 0 &&
+      nativeH > 0 &&
+      (this.video.readyState ?? 0) >= 2 &&
+      typeof createImageBitmap === 'function'
+    ) {
+      createImageBitmap(this.video)
+        .then((snap) => {
+          if (this._bitmapCtx && !this.tier1Ready && !this._destroyed) {
+            this._bitmapCtx.transferFromImageBitmap(snap);
+          } else {
+            snap.close?.();
+          }
+        })
+        .catch(() => {});
+    }
     const videoFit = getComputedStyle(this.video).objectFit || 'contain';
 
     port.postMessage({
@@ -1024,18 +1244,58 @@ export class ReverseController {
     this._updateDiag();
   }
 
+  _syncOverlayBackingSize(width, height) {
+    if (!this.overlayCanvas || !Number.isFinite(width) || !Number.isFinite(height)) {
+      return;
+    }
+    const w = Math.max(2, Math.round(width));
+    const h = Math.max(2, Math.round(height));
+    if (this.overlayCanvas.width !== w || this.overlayCanvas.height !== h) {
+      this.overlayCanvas.width = w;
+      this.overlayCanvas.height = h;
+    }
+  }
+
   _onWorkerMessage(msg) {
     if (!msg || typeof msg !== 'object') {
       return;
     }
     switch (msg.type) {
       case 'ready':
+        if (Number.isFinite(msg.seekEpoch) && msg.seekEpoch < this._seekEpoch) {
+          return;
+        }
         this.tier1Ready = true;
         this.buffering = false;
         this.qualitySwitching = false;
         this._clearSwitchWait();
-        if (Number.isFinite(msg.ptsSec)) {
+        if (
+          Number.isFinite(msg.ptsSec) &&
+          !this.userPaused &&
+          this.mode !== REVERSE_MODES.TIER1_PAUSED
+        ) {
           this.playheadSec = msg.ptsSec;
+        }
+        if (msg.decodedWidth || msg.width) {
+          this.decodedWidth = msg.decodedWidth || msg.width;
+        }
+        if (msg.decodedHeight || msg.height) {
+          this.decodedHeight = msg.decodedHeight || msg.height;
+        }
+        if (msg.sourceWidth) {
+          this.sourceWidth = msg.sourceWidth;
+        }
+        if (msg.sourceHeight) {
+          this.sourceHeight = msg.sourceHeight;
+        }
+        if (msg.colorMatrix) {
+          this.colorMatrix = msg.colorMatrix;
+        }
+        if (msg.decodePath) {
+          this.decodePath = msg.decodePath;
+        }
+        if (this.decodedWidth > 0 && this.decodedHeight > 0) {
+          this._syncOverlayBackingSize(this.decodedWidth, this.decodedHeight);
         }
         if (this.mode === REVERSE_MODES.TIER1_STARTING) {
           this.mode = this.userPaused ? REVERSE_MODES.TIER1_PAUSED : REVERSE_MODES.TIER1_PLAYING;
@@ -1063,8 +1323,33 @@ export class ReverseController {
         this._clearSwitchWait();
         this.qualitySwitching = false;
         this.buffering = false;
-        if (Number.isFinite(msg.ptsSec)) {
+        if (
+          Number.isFinite(msg.ptsSec) &&
+          !this.userPaused &&
+          this.mode !== REVERSE_MODES.TIER1_PAUSED
+        ) {
           this.playheadSec = msg.ptsSec;
+        }
+        if (msg.decodedWidth || msg.width) {
+          this.decodedWidth = msg.decodedWidth || msg.width;
+        }
+        if (msg.decodedHeight || msg.height) {
+          this.decodedHeight = msg.decodedHeight || msg.height;
+        }
+        if (msg.sourceWidth) {
+          this.sourceWidth = msg.sourceWidth;
+        }
+        if (msg.sourceHeight) {
+          this.sourceHeight = msg.sourceHeight;
+        }
+        if (msg.colorMatrix) {
+          this.colorMatrix = msg.colorMatrix;
+        }
+        if (msg.decodePath) {
+          this.decodePath = msg.decodePath;
+        }
+        if (this.decodedWidth > 0 && this.decodedHeight > 0) {
+          this._syncOverlayBackingSize(this.decodedWidth, this.decodedHeight);
         }
         if (!this.userPaused && this.mode !== REVERSE_MODES.AT_START) {
           this.mode = REVERSE_MODES.TIER1_PLAYING;
@@ -1091,6 +1376,9 @@ export class ReverseController {
       }
 
       case 'audio-flush':
+        if (Number.isFinite(msg.seekEpoch) && msg.seekEpoch < this._seekEpoch) {
+          return;
+        }
         this._awaitingAudioFlush = false;
         this._flushTopLevelAudio(msg.epoch);
         break;
@@ -1103,6 +1391,19 @@ export class ReverseController {
         break;
 
       case 'frame':
+        if (Number.isFinite(msg.seekEpoch) && msg.seekEpoch < this._seekEpoch) {
+          msg.bitmap?.close?.();
+          return;
+        }
+        if (this.userPaused || this.mode === REVERSE_MODES.TIER1_PAUSED) {
+          msg.bitmap?.close?.();
+          return;
+        }
+        if (msg.width > 0 && msg.height > 0) {
+          this.decodedWidth = msg.width;
+          this.decodedHeight = msg.height;
+          this._syncOverlayBackingSize(msg.width, msg.height);
+        }
         if (msg.bitmap) {
           if (this._bitmapCtx) {
             this._bitmapCtx.transferFromImageBitmap(msg.bitmap);
@@ -1128,7 +1429,11 @@ export class ReverseController {
           if (msg.stats.audioError) {
             this.audioError = msg.stats.audioError;
           }
-          if (Number.isFinite(msg.stats.ptsSec)) {
+          if (
+            Number.isFinite(msg.stats.ptsSec) &&
+            !this.userPaused &&
+            this.mode !== REVERSE_MODES.TIER1_PAUSED
+          ) {
             this.playheadSec = msg.stats.ptsSec;
           }
           if (
@@ -1451,11 +1756,15 @@ export class ReverseController {
       const dpr = window.devicePixelRatio || 1;
       const viewportW = Math.max(1, Math.round(rect.width));
       const viewportH = Math.max(1, Math.round(rect.height));
-      const pxW = Math.max(1, Math.round(viewportW * dpr));
-      const pxH = Math.max(1, Math.round(viewportH * dpr));
-      if (this.overlayCanvas.width !== pxW || this.overlayCanvas.height !== pxH) {
-        this.overlayCanvas.width = pxW;
-        this.overlayCanvas.height = pxH;
+      if (this.decodedWidth > 0 && this.decodedHeight > 0) {
+        this._syncOverlayBackingSize(this.decodedWidth, this.decodedHeight);
+      } else {
+        const pxW = Math.max(1, Math.round(viewportW * dpr));
+        const pxH = Math.max(1, Math.round(viewportH * dpr));
+        if (this.overlayCanvas.width !== pxW || this.overlayCanvas.height !== pxH) {
+          this.overlayCanvas.width = pxW;
+          this.overlayCanvas.height = pxH;
+        }
       }
       const videoFit = getComputedStyle(this.video).objectFit || 'contain';
       this.mainPort.postMessage({
@@ -1629,6 +1938,122 @@ export class ReverseController {
       ) {
         this._startTier1Raf();
       }
+    }
+  }
+
+  _ensureOverlayParent() {
+    return this.video.parentElement || this.video.parentNode || null;
+  }
+
+  _showSkipHud(label) {
+    const parent = this._ensureOverlayParent();
+    const doc = this.video?.ownerDocument;
+    if (!parent || !doc || !label) {
+      return;
+    }
+    if (!this._hudEl) {
+      const el = doc.createElement('div');
+      el.className = 'vsc-reverse-skip-hud';
+      el.setAttribute('aria-hidden', 'true');
+      el.style.cssText =
+        'position:absolute;top:16%;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:999px;background:rgba(15,15,15,0.78);color:#ffab91;font:600 14px/1.2 system-ui,-apple-system,sans-serif;letter-spacing:0.02em;pointer-events:none;z-index:9999998;backdrop-filter:blur(4px);box-shadow:0 2px 10px rgba(0,0,0,0.4);transition:opacity 180ms ease;';
+      parent.appendChild(el);
+      this._hudEl = el;
+    }
+    this._hudEl.textContent = label;
+    this._hudEl.style.opacity = '1';
+    if (this._hudTimer !== null) {
+      clearTimeout(this._hudTimer);
+    }
+    this._hudTimer = setTimeout(() => {
+      this._hudTimer = null;
+      if (this._hudEl) {
+        this._hudEl.style.opacity = '0';
+      }
+    }, 650);
+  }
+
+  _showPauseBezel(paused) {
+    const parent = this._ensureOverlayParent();
+    const doc = this.video?.ownerDocument;
+    if (!parent || !doc) {
+      return;
+    }
+    if (!this._bezelEl) {
+      const el = doc.createElement('div');
+      el.className = 'vsc-reverse-pause-bezel';
+      el.setAttribute('aria-hidden', 'true');
+      el.style.cssText =
+        'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:56px;height:56px;border-radius:50%;background:rgba(15,15,15,0.62);color:#fff;font:600 22px/56px system-ui,sans-serif;text-align:center;pointer-events:none;z-index:9999997;transition:opacity 220ms ease;';
+      parent.appendChild(el);
+      this._bezelEl = el;
+    }
+    this._bezelEl.textContent = paused ? '❚❚' : '◀';
+    this._bezelEl.style.opacity = '0.92';
+    if (this._bezelTimer !== null) {
+      clearTimeout(this._bezelTimer);
+    }
+    this._bezelTimer = setTimeout(() => {
+      this._bezelTimer = null;
+      if (this._bezelEl) {
+        this._bezelEl.style.opacity = '0';
+      }
+    }, 450);
+  }
+
+  _updateDebugHud(telemetry) {
+    const show =
+      Boolean(this.config?.settings?.reverseDebugHud) && this.mode !== REVERSE_MODES.INACTIVE;
+    if (!show) {
+      if (this._debugHudEl) {
+        this._debugHudEl.remove?.();
+        this._debugHudEl = null;
+      }
+      return;
+    }
+    const parent = this._ensureOverlayParent();
+    const doc = this.video?.ownerDocument;
+    if (!parent || !doc) {
+      return;
+    }
+    if (!this._debugHudEl) {
+      const el = doc.createElement('div');
+      el.className = 'vsc-reverse-debug-hud';
+      el.setAttribute('aria-hidden', 'true');
+      el.style.cssText =
+        'position:absolute;top:10px;right:10px;padding:4px 8px;border-radius:4px;background:rgba(0,0,0,0.72);color:#e0f2f1;font:11px/1.35 ui-monospace,Consolas,monospace;pointer-events:none;z-index:9999998;white-space:pre;';
+      parent.appendChild(el);
+      this._debugHudEl = el;
+    }
+    const dec = `${telemetry.decodedWidth || 0}×${telemetry.decodedHeight || 0}`;
+    const src = `${telemetry.sourceWidth || 0}×${telemetry.sourceHeight || 0}`;
+    const scale = Number(telemetry.scaleFactor || 1).toFixed(2);
+    const aq = Number(telemetry.audioQueuedSec || 0).toFixed(2);
+    this._debugHudEl.textContent =
+      `T${telemetry.activeTier} ${telemetry.decodePath || 'n/a'} | ${dec} / ${src} (${scale}x)\n` +
+      `${telemetry.colorMatrix || 'bt709'} | ${telemetry.fps || 0} fps | aq ${aq}s | ${telemetry.stallState}`;
+  }
+
+  _removeHudElements() {
+    if (this._hudTimer !== null) {
+      clearTimeout(this._hudTimer);
+      this._hudTimer = null;
+    }
+    if (this._hudEl) {
+      this._hudEl.remove?.();
+      this._hudEl = null;
+    }
+    if (this._bezelTimer !== null) {
+      clearTimeout(this._bezelTimer);
+      this._bezelTimer = null;
+    }
+    if (this._bezelEl) {
+      this._bezelEl.remove?.();
+      this._bezelEl = null;
+    }
+    if (this._debugHudEl) {
+      this._debugHudEl.remove?.();
+      this._debugHudEl = null;
     }
   }
 

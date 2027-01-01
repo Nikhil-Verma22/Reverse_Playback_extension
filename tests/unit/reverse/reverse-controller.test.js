@@ -59,7 +59,7 @@ describe('ReverseController & VSC integration (Milestone 1)', () => {
 
     expect(vc.reverseActive).toBe(true);
     expect(vc.logicalSpeed).toBe(-1.5);
-    expect(video.playbackRate).toBe(1.25); // Positive native register untouched (initialized from lastSpeed)
+    expect(video.playbackRate).toBe(1.0); // Reset cleanly to 1.0 so YouTube never holds 0.10/stale rate
     expect(config.settings.lastSpeed).toBe(1.25); // Authority untouched
     expect(video.muted).toBe(true);
     expect(vc.speedIndicator.textContent).toBe('-1.50');
@@ -144,12 +144,12 @@ describe('ReverseController & VSC integration (Milestone 1)', () => {
     expect(evt.preventDefault).toHaveBeenCalled();
     expect(evt.stopImmediatePropagation).toHaveBeenCalled();
 
-    // Mark/jump read & seek active reverse playhead
+    // Mark/jump read & seek active reverse playhead (Z/X invert by default in negative mode)
     actionHandler.setMark(video);
     expect(vc.mark).toBeCloseTo(30, 1);
 
     actionHandler.seek(video, -5);
-    expect(vc.reverseController.getPlayheadSec()).toBeCloseTo(25, 1);
+    expect(vc.reverseController.getPlayheadSec()).toBeCloseTo(35, 1);
 
     actionHandler.jumpToMark(video);
     expect(vc.reverseController.getPlayheadSec()).toBeCloseTo(30, 1);

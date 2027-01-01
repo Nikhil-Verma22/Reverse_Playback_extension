@@ -87,6 +87,7 @@
           audioPort: null,
           memoryBudgetMB: msg.memoryBudgetMB,
           audioEnabled: Boolean(msg.audioEnabled),
+          qualityMode: msg.qualityMode === 'saver' ? 'saver' : 'native',
         },
         [mainChannel.port1, ctrlChannel.port2]
       );

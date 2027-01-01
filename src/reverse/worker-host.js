@@ -130,6 +130,7 @@ export function createWorkerHost({ isActive, getPreferences }) {
               nonce,
               memoryBudgetMB: prefs.reverseMemoryBudgetMB,
               audioEnabled: prefs.reverseAudioEnabled,
+              qualityMode: prefs.reverseQualityMode || 'native',
             },
             extOrigin || '*'
           );

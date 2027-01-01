@@ -100,11 +100,40 @@
           <input id="reverseAudioEnabled" type="checkbox" />
         </div>
         <div class="row">
+          <label for="reverseInvertSeekKeys"
+            >Invert seek keys in reverse<br />
+            <em
+              >Match viewing direction for Z/X and Arrow/J/L skip keys while playing in reverse.</em
+            ></label
+          >
+          <input id="reverseInvertSeekKeys" type="checkbox" />
+        </div>
+        <div class="row">
+          <label for="reverseQualityMode"
+            >Reverse quality mode<br />
+            <em>Native Sharpness keeps 1080p/2K crisp and avoids aggressive downscaling.</em></label
+          >
+          <select id="reverseQualityMode">
+            <option value="native">Native Sharpness (Recommended)</option>
+            <option value="saver">Low-RAM Saver</option>
+          </select>
+        </div>
+        <div class="row">
           <label for="reverseMemoryBudgetMB"
             >Reverse memory budget (MiB)<br />
-            <em>Soft cap for decoded NV12 frame buffers (128–900 MiB). Default: 512.</em></label
+            <em>Soft cap for decoded frame buffers (128–1536 MiB). Default: 768.</em></label
           >
-          <input id="reverseMemoryBudgetMB" type="number" min="128" max="900" step="1" />
+          <input id="reverseMemoryBudgetMB" type="number" min="128" max="1536" step="1" />
+        </div>
+        <div class="row">
+          <label for="reverseDebugHud"
+            >Show reverse debug HUD<br />
+            <em
+              >Display decoded/source resolution, scale factor, color matrix, tier, FPS, and audio
+              queue.</em
+            ></label
+          >
+          <input id="reverseDebugHud" type="checkbox" />
         </div>
       </section>
     </div>

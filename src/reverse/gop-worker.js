@@ -48,14 +48,18 @@ export class ReverseWorkerEngine {
     this.pool = new Nv12BufferPool();
 
     this.memoryBudgetMB = REVERSE_DEFAULTS.softMemoryMB;
+    this.qualityMode = 'native';
     this.audioEnabled = true;
     this.useMainAudio = io.useMainAudio ?? true;
     this.audioPort = null;
     this.audioEpoch = 0;
+    this.seekEpoch = 0;
     this.audioSeq = 0;
     this.audioState = 'closed';
     this.audioAnchor = null;
     this.lastAudioAnchorAt = 0;
+    this.audioQueuedSec = Infinity;
+    this._audioStarvedSinceMs = 0;
     this.audioTrackCaptured = false;
     this.audioCodec = null;
     this.audioError = null;
@@ -65,11 +69,21 @@ export class ReverseWorkerEngine {
     this.sourceId = null;
     this.renderer = null;
     this.internalCanvas = null;
+    this._gpuBlitCanvas = null;
+    this._gpuBlitCtx = null;
+    this._gpuPresentCanvas = null;
+    this._gpuPresentCtx = null;
+    this.useGpuBitmapCache = false;
+    this._gpuPathFailed = false;
+    this.decodePath = 'sw-nv12';
     this.useBitmapTransfer = false;
     this.videoFit = 'contain';
     this.viewportW = 1280;
     this.viewportH = 720;
     this.dpr = 1;
+    this.sourceWidth = 0;
+    this.sourceHeight = 0;
+    this.currentMatrix = 'bt709';
 
     this._rate = -1.0;
     this.paused = false;
@@ -96,6 +110,7 @@ export class ReverseWorkerEngine {
     this.audioDecoding = false;
     this._activeAudioBatchEpoch = 0;
     this._audioFirstBlockAfterFlush = true;
+    this._lastAudioGopKey = null;
     this.audioMetaQueue = [];
 
     // Demuxed chunk caches
@@ -107,6 +122,7 @@ export class ReverseWorkerEngine {
     this.videoEos = false;
     this.historyExhausted = false;
     this.seekableStartSec = 0;
+    this._pendingSeekTargetSec = null;
 
     // Ping-pong GOP slots
     this.activeSlot = null; // { gopId, initId, frames: [], segSeqs: [] }
@@ -169,9 +185,15 @@ export class ReverseWorkerEngine {
     });
   }
 
-  configureBootstrap({ memoryBudgetMB, audioEnabled, audioPort }) {
+  configureBootstrap({ memoryBudgetMB, audioEnabled, audioPort, qualityMode }) {
     if (Number.isFinite(memoryBudgetMB)) {
-      this.memoryBudgetMB = Math.min(900, Math.max(128, Math.round(memoryBudgetMB)));
+      this.memoryBudgetMB = Math.min(
+        REVERSE_DEFAULTS.maxMemoryMB,
+        Math.max(REVERSE_DEFAULTS.minMemoryMB, Math.round(memoryBudgetMB))
+      );
+    }
+    if (qualityMode === 'saver' || qualityMode === 'native') {
+      this.qualityMode = qualityMode;
     }
     this.audioEnabled = Boolean(audioEnabled);
     if (audioPort) {
@@ -238,17 +260,22 @@ export class ReverseWorkerEngine {
     this.audioEpoch += 1;
     this.audioSeq = 0;
     this.audioAnchor = null;
+    this.audioQueuedSec = 0;
+    this._audioStarvedSinceMs = 0;
     this._audioFirstBlockAfterFlush = true;
+    this._lastAudioGopKey = null;
     if (this.audioPort) {
       this.audioPort.postMessage({
         type: 'flush',
         epoch: this.audioEpoch,
+        seekEpoch: this.seekEpoch,
         mediaTimeUs: Math.max(0, Math.round(mediaTimeUs)),
       });
     } else {
       this.postMain({
         type: 'audio-flush',
         epoch: this.audioEpoch,
+        seekEpoch: this.seekEpoch,
         mediaTimeUs: Math.max(0, Math.round(mediaTimeUs)),
       });
     }
@@ -278,20 +305,25 @@ export class ReverseWorkerEngine {
   }
 
   handleAudioAnchor(msg) {
-    if (
-      !msg ||
-      !Number.isFinite(msg.mediaTimeSec) ||
-      (Number.isFinite(msg.epoch) && msg.epoch !== this.audioEpoch)
-    ) {
+    if (!msg || (Number.isFinite(msg.epoch) && msg.epoch !== this.audioEpoch)) {
       return;
     }
-    this.audioAnchor = {
-      mediaTimeSec: msg.mediaTimeSec,
-      contextTime: msg.contextTime || 0,
-      effectiveRate: msg.effectiveRate ?? this._rate,
-      starved: Boolean(msg.starved),
-    };
-    this.lastAudioAnchorAt = performance.now();
+    if (Number.isFinite(msg.audioQueuedSec)) {
+      this.audioQueuedSec = Math.max(0, msg.audioQueuedSec);
+    } else if (msg.starved) {
+      this.audioQueuedSec = 0;
+    }
+    if (Number.isFinite(msg.mediaTimeSec) && !msg.starved) {
+      this.audioAnchor = {
+        mediaTimeSec: msg.mediaTimeSec,
+        contextTime: msg.contextTime || 0,
+        effectiveRate: msg.effectiveRate ?? this._rate,
+        starved: false,
+      };
+      this.lastAudioAnchorAt = performance.now();
+    } else if (msg.starved) {
+      this.audioAnchor = null;
+    }
   }
 
   handleHistoryExhausted() {
@@ -505,6 +537,14 @@ export class ReverseWorkerEngine {
           if (matchesTarget && !this.activeDecoding && this.gops.length > 0) {
             this._startFromPlayhead(this.playheadSec, { fromQualitySwitch: true });
           }
+        } else if (
+          this._pendingSeekTargetSec !== null &&
+          !this.activeDecoding &&
+          this._isTimeCoveredByVideo(this._pendingSeekTargetSec)
+        ) {
+          const target = this._pendingSeekTargetSec;
+          this._pendingSeekTargetSec = null;
+          this._startFromPlayhead(target);
         } else if (!this.activeSlot && !this.activeDecoding) {
           this._startFromPlayhead(this.playheadSec);
         } else if (this.activeSlot && !this.standbySlot && !this.standbyDecoding) {
@@ -644,10 +684,28 @@ export class ReverseWorkerEngine {
       return;
     }
 
-    await this._startFromPlayhead(this.playheadSec);
+    await this._startFromPlayhead(this.playheadSec, { fromEntry: true });
   }
 
-  async _startFromPlayhead(targetSec, { fromQualitySwitch = false } = {}) {
+  _isTimeCoveredByVideo(timeSec) {
+    if (!this.sourceId || !Number.isFinite(timeSec)) {
+      return false;
+    }
+    const segs = this.store.getSegmentsForTrack(this.sourceId, 'video');
+    for (const s of segs) {
+      if (
+        Number.isFinite(s.startSec) &&
+        Number.isFinite(s.endSec) &&
+        timeSec >= s.startSec - 0.15 &&
+        timeSec <= s.endSec + 0.15
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async _startFromPlayhead(targetSec, { fromQualitySwitch = false, fromEntry = false } = {}) {
     if (this.destroyed || this.fallbackEmitted || this.gops.length === 0) {
       return;
     }
@@ -667,7 +725,13 @@ export class ReverseWorkerEngine {
 
     const gop = this.gops[gopIdx];
     this.activeDecoding = true;
-    const slot = await this._decodeGop(gop, myGen);
+    // On positive -> negative entry, decode only [keyframe..currentPts + 250ms]
+    // (preserving B-frame reorder margin) to eliminate multi-second entry stalls.
+    const maxTsUs =
+      fromEntry && gop.chunks.length > 24 && targetUs < gop.endPtsUs - 500000
+        ? targetUs + 250000
+        : null;
+    const slot = await this._decodeGop(gop, myGen, { maxTimestampUs: maxTsUs });
     this.activeDecoding = false;
 
     if (myGen !== this.generation || this.destroyed || this.fallbackEmitted) {
@@ -691,6 +755,9 @@ export class ReverseWorkerEngine {
     this.activeFrameIdx = idx;
 
     const firstFrame = slot.frames[idx];
+    if (this.paused) {
+      return;
+    }
     this.playheadSec = firstFrame.timestampUs / 1e6;
     this.basePtsSec = this.playheadSec;
     this.baseWallMs = performance.now();
@@ -703,14 +770,21 @@ export class ReverseWorkerEngine {
     this.postMain({
       type: fromQualitySwitch ? 'quality-switch-ready' : 'ready',
       ptsSec: this.playheadSec,
+      seekEpoch: this.seekEpoch,
       codec: this.currentCodec,
       width: firstFrame.width,
       height: firstFrame.height,
+      decodedWidth: firstFrame.width,
+      decodedHeight: firstFrame.height,
+      sourceWidth: this.sourceWidth || firstFrame.width,
+      sourceHeight: this.sourceHeight || firstFrame.height,
+      colorMatrix: firstFrame.matrix || this.currentMatrix,
+      decodePath: this.decodePath,
       scaleFactor: this.targetDims?.scale ?? 1,
     });
 
-    // Reset audio from new playhead
-    this.audioNextTargetUs = firstFrame.timestampUs;
+    // Reset audio from new playhead (re-anchor to GOP end margin so audio starts promptly)
+    this.audioNextTargetUs = Math.max(0, firstFrame.timestampUs);
     this._flushAudioWorklet(this.audioNextTargetUs);
     this._setAudioWorkletRate(this._audioActive() ? this._rate : 0);
     if (this._audioActive()) {
@@ -782,17 +856,35 @@ export class ReverseWorkerEngine {
       return null;
     }
 
+    const srcW = config.codedWidth || this.viewportW;
+    const srcH = config.codedHeight || this.viewportH;
+    this.sourceWidth = srcW;
+    this.sourceHeight = srcH;
+
+    // Adaptive compressed replay ring buffer: 48 MiB for <=1080p, 160 MiB for >1080p/4K
+    this.store.maxCompressedBytes =
+      srcH > 1080
+        ? REVERSE_DEFAULTS.compressedBudgetBytes4K
+        : Math.max(
+            REVERSE_DEFAULTS.compressedBudgetBytes1080p,
+            Math.min(this.store.maxCompressedBytes, REVERSE_DEFAULTS.compressedBudgetBytes)
+          );
+
     const softCapBytes = this.memoryBudgetMB * 1024 * 1024;
-    const hardCapBytes = Math.min(900 * 1024 * 1024, Math.round(softCapBytes * 1.75));
+    const hardCapBytes = Math.min(
+      REVERSE_DEFAULTS.maxMemoryMB * 1024 * 1024,
+      Math.round(softCapBytes * 2)
+    );
     const dims = computeTargetDimensions(
-      config.codedWidth || this.viewportW,
-      config.codedHeight || this.viewportH,
+      srcW,
+      srcH,
       gopFrameCount,
       this.viewportW,
       this.viewportH,
       this.dpr,
       softCapBytes,
-      hardCapBytes
+      hardCapBytes,
+      this.qualityMode
     );
     if (!dims.ok) {
       this._emitFallback(dims.reason);
@@ -808,28 +900,54 @@ export class ReverseWorkerEngine {
       return this.videoDecoder;
     }
 
+    const wantsGpuZeroReadback =
+      this.qualityMode === 'native' &&
+      srcH > 1080 &&
+      this.useBitmapTransfer &&
+      Boolean(this.renderer) &&
+      !this.renderer.isSoftwareGl &&
+      !this._gpuPathFailed &&
+      typeof OffscreenCanvas !== 'undefined';
+
     let chosenConfig = config;
+    let nextUseGpuCache = false;
     if (typeof this.VideoDecoderCtor.isConfigSupported === 'function') {
-      // Prefer software WebCodecs decode for reverse GOP caching: avoids expensive
-      // GPU->CPU D3D11VA/VideoToolbox readbacks on copyTo() (2.3x-4.8x faster on real GPUs).
-      const swCandidate = { ...config, hardwareAcceleration: 'prefer-software' };
-      const swSupport = await this.VideoDecoderCtor.isConfigSupported(swCandidate);
-      if (this.destroyed || this.fallbackEmitted || myGen !== this.generation) {
-        return null;
-      }
-      if (swSupport?.supported) {
-        chosenConfig = swCandidate;
-      } else {
-        const support = await this.VideoDecoderCtor.isConfigSupported(config);
+      if (wantsGpuZeroReadback) {
+        const hwCandidate = { ...config, hardwareAcceleration: 'prefer-hardware' };
+        const hwSupport = await this.VideoDecoderCtor.isConfigSupported(hwCandidate);
         if (this.destroyed || this.fallbackEmitted || myGen !== this.generation) {
           return null;
         }
-        if (!support?.supported) {
-          this._emitFallback(FALLBACK_REASONS.UNSUPPORTED_CODEC);
+        if (hwSupport?.supported) {
+          chosenConfig = hwCandidate;
+          nextUseGpuCache = true;
+        }
+      }
+      if (!nextUseGpuCache) {
+        // Software WebCodecs decode for CPU NV12 GOP caching avoids expensive
+        // GPU->CPU D3D11VA/VideoToolbox readbacks on copyTo().
+        const swCandidate = { ...config, hardwareAcceleration: 'prefer-software' };
+        const swSupport = await this.VideoDecoderCtor.isConfigSupported(swCandidate);
+        if (this.destroyed || this.fallbackEmitted || myGen !== this.generation) {
           return null;
+        }
+        if (swSupport?.supported) {
+          chosenConfig = swCandidate;
+        } else {
+          const support = await this.VideoDecoderCtor.isConfigSupported(config);
+          if (this.destroyed || this.fallbackEmitted || myGen !== this.generation) {
+            return null;
+          }
+          if (!support?.supported) {
+            this._emitFallback(FALLBACK_REASONS.UNSUPPORTED_CODEC);
+            return null;
+          }
         }
       }
     }
+
+    this.useGpuBitmapCache = nextUseGpuCache;
+    this.decodePath = nextUseGpuCache ? 'gpu-zero-readback' : 'sw-nv12';
 
     if (this.videoDecoder && this.videoDecoder.state !== 'closed') {
       if (!this.qualitySwitching) {
@@ -952,19 +1070,6 @@ export class ReverseWorkerEngine {
       return;
     }
 
-    const format = frame.format;
-    if (!isSupportedYuvFormat(format)) {
-      try {
-        frame.close();
-      } finally {
-        this.openVideoFrames -= 1;
-        this.closedVideoFrames += 1;
-        this._notifyFrameWaiters();
-      }
-      this._emitFallback(FALLBACK_REASONS.UNSUPPORTED_PIXEL_FORMAT);
-      return;
-    }
-
     const rect = frame.visibleRect
       ? {
           x: Math.floor(frame.visibleRect.x / 2) * 2,
@@ -983,8 +1088,79 @@ export class ReverseWorkerEngine {
     const dstH = activeCtx.targetH;
     const tsUs = frame.timestamp;
     const durUs = frame.duration || 33333;
-    const matrix = normalizeColorMatrix(frame.colorSpace?.matrix);
+    const matrix = normalizeColorMatrix(frame.colorSpace?.matrix, rect.height);
     const fullRange = Boolean(frame.colorSpace?.fullRange);
+    this.currentMatrix = matrix;
+
+    // Zero-readback GPU path for 2K/4K: blit VideoFrame on-GPU straight into an
+    // owned ImageBitmap and close VideoFrame synchronously so Chrome's ~10-surface
+    // hardware decoder pool never stalls.
+    if (this.useGpuBitmapCache && !this._gpuPathFailed && typeof OffscreenCanvas !== 'undefined') {
+      try {
+        if (
+          !this._gpuBlitCanvas ||
+          this._gpuBlitCanvas.width !== dstW ||
+          this._gpuBlitCanvas.height !== dstH
+        ) {
+          this._gpuBlitCanvas = new OffscreenCanvas(dstW, dstH);
+          this._gpuBlitCtx = this._gpuBlitCanvas.getContext('2d', {
+            alpha: false,
+            desynchronized: true,
+          });
+        }
+        if (this._gpuBlitCtx && typeof this._gpuBlitCanvas.transferToImageBitmap === 'function') {
+          this._gpuBlitCtx.drawImage(
+            frame,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            0,
+            0,
+            dstW,
+            dstH
+          );
+          const bitmap = this._gpuBlitCanvas.transferToImageBitmap();
+          activeCtx.frames.push({
+            timestampUs: tsUs,
+            durationUs: durUs,
+            width: dstW,
+            height: dstH,
+            format: 'BITMAP',
+            matrix,
+            fullRange,
+            bitmap,
+          });
+          try {
+            frame.close();
+          } finally {
+            this.openVideoFrames -= 1;
+            this.closedVideoFrames += 1;
+            this._notifyFrameWaiters();
+          }
+          return;
+        }
+      } catch {
+        // Auto-fallback to software NV12 if GPU blit fails
+        this.useGpuBitmapCache = false;
+        this._gpuPathFailed = true;
+        this.decodePath = 'sw-nv12';
+      }
+    }
+
+    const format = frame.format;
+    if (!isSupportedYuvFormat(format)) {
+      try {
+        frame.close();
+      } finally {
+        this.openVideoFrames -= 1;
+        this.closedVideoFrames += 1;
+        this._notifyFrameWaiters();
+      }
+      this._emitFallback(FALLBACK_REASONS.UNSUPPORTED_PIXEL_FORMAT);
+      return;
+    }
+
     const isFullCoded =
       rect.x === 0 &&
       rect.y === 0 &&
@@ -1158,9 +1334,15 @@ export class ReverseWorkerEngine {
     activeCtx.copyChain = job;
   }
 
-  async _decodeGop(gop, myGen) {
+  async _decodeGop(gop, myGen, { maxTimestampUs = null } = {}) {
     const keyOnly = this._rate <= REVERSE_DEFAULTS.fastSeekThreshold;
-    const feedChunks = keyOnly ? gop.chunks.filter((c) => c.type === 'key') : gop.chunks;
+    let feedChunks = keyOnly ? gop.chunks.filter((c) => c.type === 'key') : gop.chunks;
+    if (Number.isFinite(maxTimestampUs) && !keyOnly) {
+      const sliced = feedChunks.filter((c) => c.timestampUs <= maxTimestampUs);
+      if (sliced.length > 0 && sliced[0].type === 'key') {
+        feedChunks = sliced;
+      }
+    }
     if (feedChunks.length === 0) {
       return null;
     }
@@ -1169,6 +1351,8 @@ export class ReverseWorkerEngine {
     if (!decoder || myGen !== this.generation || this.destroyed) {
       return null;
     }
+
+    const yieldBatchSize = this.sourceHeight >= 2000 ? 2 : this.sourceHeight > 1080 ? 4 : 8;
 
     this.store.pinSegments(gop.segSeqs);
     const ctx = {
@@ -1208,7 +1392,7 @@ export class ReverseWorkerEngine {
           })
         );
         fedInBatch += 1;
-        if (fedInBatch >= 8) {
+        if (fedInBatch >= yieldBatchSize) {
           fedInBatch = 0;
           await this._macroYield();
         }
@@ -1234,7 +1418,11 @@ export class ReverseWorkerEngine {
 
     if (myGen !== this.generation || this.destroyed) {
       for (const f of ctx.frames) {
-        this.pool.release(f.buffer);
+        if (f.bitmap) {
+          f.bitmap.close?.();
+        } else {
+          this.pool.release(f.buffer);
+        }
       }
       return null;
     }
@@ -1385,10 +1573,35 @@ export class ReverseWorkerEngine {
     }
 
     if (this._audioActive() && !this.audioDecoding) {
+      this._checkAudioWatchdog(nowMs);
       this._pumpAudioBatch().catch(() => {});
     }
 
     this._emitTelemetry(nowMs, false);
+  }
+
+  _checkAudioWatchdog(nowMs) {
+    if (!this.useMainAudio || !this._audioActive() || this.audioDecoding) {
+      this._audioStarvedSinceMs = 0;
+      return;
+    }
+    const minQueued = REVERSE_DEFAULTS.audioWatchdogMinQueuedSec;
+    if (this.audioQueuedSec < minQueued) {
+      if (this._audioStarvedSinceMs === 0) {
+        this._audioStarvedSinceMs = nowMs;
+      } else if (nowMs - this._audioStarvedSinceMs >= REVERSE_DEFAULTS.audioWatchdogStallMs) {
+        this._audioStarvedSinceMs = nowMs;
+        // Re-anchor audio right at current playhead and recreate decoder if closed/errored
+        this.audioNextTargetUs = Math.max(0, (this.playheadSec + 0.05) * 1e6);
+        if (this.audioDecoder && this.audioDecoder.state === 'closed') {
+          this.audioDecoder = null;
+          this.activeAudioInitId = null;
+        }
+        this._audioFirstBlockAfterFlush = true;
+      }
+    } else {
+      this._audioStarvedSinceMs = 0;
+    }
   }
 
   _presentFrame(frame) {
@@ -1396,6 +1609,41 @@ export class ReverseWorkerEngine {
       return;
     }
     const t0 = performance.now();
+    if (frame.bitmap && this.useBitmapTransfer && typeof OffscreenCanvas !== 'undefined') {
+      try {
+        if (
+          !this._gpuPresentCanvas ||
+          this._gpuPresentCanvas.width !== frame.width ||
+          this._gpuPresentCanvas.height !== frame.height
+        ) {
+          this._gpuPresentCanvas = new OffscreenCanvas(frame.width, frame.height);
+          this._gpuPresentCtx = this._gpuPresentCanvas.getContext('2d', {
+            alpha: false,
+            desynchronized: true,
+          });
+        }
+        if (this._gpuPresentCtx) {
+          this._gpuPresentCtx.drawImage(frame.bitmap, 0, 0);
+          const bitmap = this._gpuPresentCanvas.transferToImageBitmap();
+          this.postMain(
+            {
+              type: 'frame',
+              bitmap,
+              ptsSec: frame.timestampUs / 1e6,
+              seekEpoch: this.seekEpoch,
+              width: frame.width,
+              height: frame.height,
+            },
+            [bitmap]
+          );
+          this.totalRenderMs += performance.now() - t0;
+          this.renderCount += 1;
+          return;
+        }
+      } catch {
+        // Fall through to renderer if available
+      }
+    }
     this.renderer.renderFrame(frame, this.videoFit);
     if (
       this.useBitmapTransfer &&
@@ -1403,7 +1651,17 @@ export class ReverseWorkerEngine {
       typeof this.internalCanvas.transferToImageBitmap === 'function'
     ) {
       const bitmap = this.internalCanvas.transferToImageBitmap();
-      this.postMain({ type: 'frame', bitmap, ptsSec: frame.timestampUs / 1e6 }, [bitmap]);
+      this.postMain(
+        {
+          type: 'frame',
+          bitmap,
+          ptsSec: frame.timestampUs / 1e6,
+          seekEpoch: this.seekEpoch,
+          width: frame.width,
+          height: frame.height,
+        },
+        [bitmap]
+      );
     }
     this.totalRenderMs += performance.now() - t0;
     this.renderCount += 1;
@@ -1455,7 +1713,20 @@ export class ReverseWorkerEngine {
     if (activeRange.start <= 0.1) {
       return;
     }
-    if (this.playheadSec - activeRange.start <= REVERSE_DEFAULTS.prefetchLeadSec) {
+    let avgGopSec = 2.0;
+    if (this.gops.length > 0) {
+      let total = 0;
+      for (const g of this.gops) {
+        total += Math.max(0.5, (g.endPtsUs - g.startPtsUs) / 1e6);
+      }
+      avgGopSec = total / this.gops.length;
+    }
+    const isHighRes = this.sourceHeight > 1080;
+    const leadSec = isHighRes
+      ? Math.max(REVERSE_DEFAULTS.prefetchLead4KSec, 3 * avgGopSec)
+      : Math.max(REVERSE_DEFAULTS.prefetchLeadSec, 2 * avgGopSec);
+
+    if (this.playheadSec - activeRange.start <= leadSec) {
       const targetTimeSec = Math.max(0, activeRange.start - REVERSE_DEFAULTS.nudgeStepSec);
       this.postMain({
         type: 'need-earlier-history',
@@ -1507,7 +1778,21 @@ export class ReverseWorkerEngine {
       REVERSE_DEFAULTS.audioBlockAheadSec,
       0.9 * Math.abs(this._rate)
     );
-    if (this.useMainAudio && this.audioNextTargetUs < (this.playheadSec - scaledAheadSec) * 1e6) {
+    // Re-anchor audio immediately if starved or drifted out of the active playhead window
+    // (eliminates 10-second audio dropouts after seeks/buffering stalls).
+    const maxAheadUs = (this.playheadSec + 0.75) * 1e6;
+    const minAheadUs = (this.playheadSec - scaledAheadSec - 0.5) * 1e6;
+    if (
+      this.useMainAudio &&
+      (this.audioNextTargetUs > maxAheadUs ||
+        (this.audioQueuedSec < REVERSE_DEFAULTS.audioWatchdogMinQueuedSec &&
+          this.audioNextTargetUs < minAheadUs))
+    ) {
+      this.audioNextTargetUs = Math.max(0, (this.playheadSec + 0.05) * 1e6);
+    } else if (
+      this.useMainAudio &&
+      this.audioNextTargetUs < (this.playheadSec - scaledAheadSec) * 1e6
+    ) {
       return;
     }
     const separateAudioSegs = this.store.getSegmentsForTrack(this.sourceId, 'audio');
@@ -1551,10 +1836,11 @@ export class ReverseWorkerEngine {
       return;
     }
 
-    // Gap guard: never play audio from far below the current video playhead (e.g. missing hole)
+    // Gap guard: allow audio within [playheadSec - 4s, playheadSec + 0.5s] so independent
+    // YouTube audio/video segment boundaries never starve audio for a full cycle.
     const endChunk = deduped[endIdx];
     const endChunkEndUs = endChunk.timestampUs + (endChunk.durationUs || 0);
-    if (endChunkEndUs < (this.playheadSec - 0.5) * 1e6) {
+    if (endChunkEndUs < (this.playheadSec - 4.0) * 1e6) {
       return;
     }
 
@@ -1736,20 +2022,24 @@ export class ReverseWorkerEngine {
             transfers.push(out.buffer);
           }
           const isTrackStart = batchStart === 0 && compatibleStart === 0;
-          if (this._audioFirstBlockAfterFlush || isTrackStart) {
-            this._applyFadeRamp(
-              channels,
-              sampleRate,
-              this._audioFirstBlockAfterFlush,
-              isTrackStart
-            );
-            this._audioFirstBlockAfterFlush = false;
+          const activeGopKey = this.activeSlot?.gopId || null;
+          const gopChanged =
+            activeGopKey !== null &&
+            this._lastAudioGopKey !== null &&
+            activeGopKey !== this._lastAudioGopKey;
+          const fadeStart = this._audioFirstBlockAfterFlush || gopChanged || compatibleStart > 0;
+          const fadeEnd = isTrackStart || gopChanged || compatibleStart > 0;
+          if (fadeStart || fadeEnd) {
+            this._applyFadeRamp(channels, sampleRate, fadeStart, fadeEnd);
           }
+          this._audioFirstBlockAfterFlush = false;
+          this._lastAudioGopKey = activeGopKey;
           this.decodedAudioBlocks += 1;
           this.postMain(
             {
               type: 'audio-block',
               epoch: this.audioEpoch,
+              seekEpoch: this.seekEpoch,
               seq: this.audioSeq++,
               startMediaTimeUs: last.origTsUs,
               endMediaTimeUs: first.origTsUs + first.origDurUs,
@@ -1862,16 +2152,49 @@ export class ReverseWorkerEngine {
     }
   }
 
-  handleSeek(timeSec) {
-    this.playheadSec = Math.max(0, timeSec);
-    this.basePtsSec = this.playheadSec;
-    this.baseWallMs = performance.now();
-    this.audioNextTargetUs = this.playheadSec * 1e6;
-    this.historyExhausted = false;
-    this._flushAudioWorklet(this.audioNextTargetUs);
-    if (this.initialized && this.gops.length > 0) {
-      this._startFromPlayhead(this.playheadSec);
+  handleSeek(timeSec, seekEpoch = null) {
+    if (Number.isFinite(seekEpoch)) {
+      this.seekEpoch = seekEpoch;
     }
+    const targetSec = Math.max(0, timeSec);
+    this.playheadSec = targetSec;
+    this.basePtsSec = targetSec;
+    this.baseWallMs = performance.now();
+    this.audioNextTargetUs = targetSec * 1e6;
+    this.historyExhausted = false;
+    this._pendingSeekTargetSec = null;
+    this._flushAudioWorklet(this.audioNextTargetUs);
+    if (!this.initialized) {
+      return;
+    }
+    if (targetSec <= 0) {
+      this.paused = true;
+      this._setBuffering(false);
+      this.postMain({ type: 'reach-start', ptsSec: 0 });
+      return;
+    }
+    if (this.gops.length === 0) {
+      return;
+    }
+    if (this._isTimeCoveredByVideo(targetSec)) {
+      this._startFromPlayhead(targetSec);
+      return;
+    }
+    // Outside cached SegmentStore: hold buffering, flush old slots, and issue ONE prefetch nudge.
+    this.generation += 1;
+    this._notifyFrameWaiters();
+    this._releaseSlot(this.activeSlot);
+    this._releaseSlot(this.standbySlot);
+    this.activeSlot = null;
+    this.standbySlot = null;
+    this.activeFrameIdx = -1;
+    this._pendingSeekTargetSec = targetSec;
+    this._setBuffering(true);
+    this.postMain({
+      type: 'need-earlier-history',
+      targetTimeSec: Math.max(0, targetSec - 2.0),
+      earliestBufferedSec: targetSec,
+    });
   }
 
   handleResize({ viewportW, viewportH, dpr, videoFit }) {
@@ -1879,7 +2202,42 @@ export class ReverseWorkerEngine {
     this.viewportH = viewportH || this.viewportH;
     this.dpr = dpr || this.dpr;
     this.videoFit = videoFit || this.videoFit;
-    this.renderer?.resize(this.viewportW, this.viewportH, this.dpr);
+    if (!this.useBitmapTransfer) {
+      this.renderer?.resize(this.viewportW, this.viewportH, this.dpr);
+    }
+    // Re-evaluate target dimensions on Theater / Fullscreen resize (never stay stuck at small res)
+    if (this.initialized && this.activeDecoderInitId && this.qualityMode === 'saver') {
+      const initEntry = this.demuxer.initCache.get(this.activeDecoderInitId);
+      const cfg = initEntry?.videoConfig;
+      if (cfg) {
+        const softCapBytes = this.memoryBudgetMB * 1024 * 1024;
+        const hardCapBytes = Math.min(
+          REVERSE_DEFAULTS.maxMemoryMB * 1024 * 1024,
+          Math.round(softCapBytes * 2)
+        );
+        const curGopFrames = this.activeSlot?.frames?.length || 60;
+        const nextDims = computeTargetDimensions(
+          cfg.codedWidth || this.viewportW,
+          cfg.codedHeight || this.viewportH,
+          curGopFrames,
+          this.viewportW,
+          this.viewportH,
+          this.dpr,
+          softCapBytes,
+          hardCapBytes,
+          this.qualityMode
+        );
+        if (
+          nextDims.ok &&
+          this.targetDims &&
+          (nextDims.width > this.targetDims.width || nextDims.height > this.targetDims.height)
+        ) {
+          this.targetDims = nextDims;
+          this._startFromPlayhead(this.playheadSec);
+          return;
+        }
+      }
+    }
     if (
       this.activeSlot &&
       this.activeFrameIdx >= 0 &&
@@ -1932,7 +2290,11 @@ export class ReverseWorkerEngine {
       return;
     }
     for (const f of slot.frames) {
-      this.pool.release(f.buffer);
+      if (f.bitmap) {
+        f.bitmap.close?.();
+      } else {
+        this.pool.release(f.buffer);
+      }
     }
     slot.frames.length = 0;
   }
@@ -1966,6 +2328,12 @@ export class ReverseWorkerEngine {
       compressedBytes: st.compressedBytes,
       nv12Bytes: this.pool.getAllocatedBytes(),
       scaleFactor: this.targetDims?.scale ?? 1,
+      sourceWidth: this.sourceWidth || this.targetDims?.width || 0,
+      sourceHeight: this.sourceHeight || this.targetDims?.height || 0,
+      decodedWidth: this.targetDims?.width || 0,
+      decodedHeight: this.targetDims?.height || 0,
+      colorMatrix: this.currentMatrix,
+      decodePath: this.decodePath,
       openVideoFrames: this.openVideoFrames,
       closedVideoFrames: this.closedVideoFrames,
       leakedVideoFrames: this.openVideoFrames,
@@ -2039,6 +2407,10 @@ export class ReverseWorkerEngine {
     this.renderer?.destroy();
     this.renderer = null;
     this.internalCanvas = null;
+    this._gpuBlitCanvas = null;
+    this._gpuBlitCtx = null;
+    this._gpuPresentCanvas = null;
+    this._gpuPresentCtx = null;
 
     if (this._yieldChannel) {
       try {
@@ -2088,6 +2460,7 @@ if (
       memoryBudgetMB: msg.memoryBudgetMB,
       audioEnabled: msg.audioEnabled,
       audioPort: msg.audioPort,
+      qualityMode: msg.qualityMode,
     });
 
     controlPort.onmessage = (e) => {
@@ -2170,7 +2543,7 @@ if (
           engine.handleResume();
           break;
         case 'seek':
-          engine.handleSeek(d.timeSec);
+          engine.handleSeek(d.timeSec, d.seekEpoch);
           break;
         case 'resize':
           engine.handleResize(d);

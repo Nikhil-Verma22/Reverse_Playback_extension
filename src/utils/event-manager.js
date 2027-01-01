@@ -62,6 +62,16 @@ class EventManager {
     docs.forEach((doc) => {
       const keydownHandler = (event) => this.handleKeydown(event);
       const keyupHandler = (event) => this.handleKeyup(event);
+      const view = doc.defaultView;
+      if (view && typeof view.addEventListener === 'function') {
+        view.addEventListener('keydown', keydownHandler, true);
+        if (!this.listeners.has(view)) {
+          this.listeners.set(view, []);
+        }
+        this.listeners
+          .get(view)
+          .push({ type: 'keydown', handler: keydownHandler, useCapture: true });
+      }
       doc.addEventListener('keydown', keydownHandler, true);
       doc.addEventListener('keyup', keyupHandler, true);
 
@@ -128,6 +138,18 @@ class EventManager {
     const keyBinding = this.findMatchingBinding(event);
 
     if (keyBinding) {
+      const hasReverseNoMark =
+        keyBinding.action === 'jump' &&
+        event.code === 'KeyJ' &&
+        mediaElements.some(
+          (el) =>
+            el.vsc?.reverseActive &&
+            el.vsc?.logicalSpeed < 0 &&
+            (el.vsc.mark === null || el.vsc.mark === undefined)
+        );
+      if (hasReverseNoMark && this.handleReversePlaybackKey(event, mediaElements)) {
+        return false;
+      }
       this.actionHandler.runAction(keyBinding.action, keyBinding.value, event);
 
       if (this.config.settings.exclusiveKeys) {
@@ -150,8 +172,8 @@ class EventManager {
   }
 
   /**
-   * Intercept plain Space / KeyK when reverse playback owns a video so
-   * YouTube's native play/pause overlay does not desynchronize.
+   * Intercept plain Space / KeyK / ArrowLeft / ArrowRight / KeyJ / KeyL when
+   * reverse playback owns a video so YouTube never seeks or flashes its bezel.
    * @param {KeyboardEvent} event
    * @param {HTMLMediaElement[]} mediaElements
    * @returns {boolean} True if handled
@@ -162,7 +184,12 @@ class EventManager {
       return false;
     }
     const isPlayPause = event.code === 'Space' || event.code === 'KeyK';
-    if (!isPlayPause) {
+    const isSkipKey =
+      event.code === 'ArrowLeft' ||
+      event.code === 'ArrowRight' ||
+      event.code === 'KeyJ' ||
+      event.code === 'KeyL';
+    if (!isPlayPause && !isSkipKey) {
       return false;
     }
     const origin = this.keyOrigin(event);
@@ -185,8 +212,29 @@ class EventManager {
       return false;
     }
 
-    for (const el of activeReverse) {
-      el.vsc.reverseController.togglePause();
+    if (isPlayPause) {
+      for (const el of activeReverse) {
+        el.vsc.reverseController.togglePause();
+      }
+      event.preventDefault?.();
+      event.stopImmediatePropagation?.();
+      return true;
+    }
+
+    // Skip keys apply only when logicalSpeed < 0 (active negative playback).
+    const negativeReverse = activeReverse.filter((el) => el.vsc.logicalSpeed < 0);
+    if (negativeReverse.length === 0) {
+      return false;
+    }
+
+    const mag = event.code === 'KeyJ' || event.code === 'KeyL' ? 10 : 5;
+    const isForwardViewing = event.code === 'ArrowRight' || event.code === 'KeyL';
+    // In negative mode, advancing forward in viewing direction DECREASES ptsSec.
+    const deltaPts = isForwardViewing ? -mag : mag;
+    const hudLabel = isForwardViewing ? `▶ +${mag}s` : `◀ -${mag}s`;
+
+    for (const el of negativeReverse) {
+      el.vsc.reverseController.seekRelative(deltaPts, hudLabel);
     }
     event.preventDefault?.();
     event.stopImmediatePropagation?.();
@@ -522,7 +570,7 @@ class EventManager {
     const video = event.composedPath ? event.composedPath()[0] : event.target;
 
     // Skip if no VSC controller attached or reverse engine owns this element
-    if (!video.vsc || video.vsc.reverseActive) {
+    if (!video.vsc || video.vsc.reverseActive || video.vsc.logicalSpeed < 0) {
       window.VSC.logger.debug('Skipping ratechange - no VSC controller or reverse mode active');
       return;
     }
