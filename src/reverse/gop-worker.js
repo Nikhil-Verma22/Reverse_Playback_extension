@@ -134,6 +134,7 @@ export class ReverseWorkerEngine {
     // Hardware surface & copy tracking
     this.generation = 0;
     this.openVideoFrames = 0;
+    this.openAudioData = 0;
     this.closedVideoFrames = 0;
     this._frameWaiters = [];
     this.drops = 0;
@@ -624,7 +625,20 @@ export class ReverseWorkerEngine {
     this.gops = this.demuxer.buildGops(allChunks);
   }
 
-  async handleInit({ sourceId, startTimeSec, speed, canvas, viewportW, viewportH, dpr, videoFit }) {
+  async handleInit({
+    sourceId,
+    startTimeSec,
+    speed,
+    canvas,
+    viewportW,
+    viewportH,
+    dpr,
+    videoFit,
+    seekEpoch,
+  }) {
+    if (Number.isFinite(seekEpoch)) {
+      this.seekEpoch = seekEpoch;
+    }
     this.sourceId = sourceId;
     this.playheadSec = Math.max(0, startTimeSec || 0);
     this.basePtsSec = this.playheadSec;
@@ -2068,6 +2082,7 @@ export class ReverseWorkerEngine {
   }
 
   _onAudioDecoded(audioData, myEpoch) {
+    this.openAudioData += 1;
     try {
       if (myEpoch !== this.audioEpoch || !this._currentAudioBatch) {
         return;
@@ -2107,6 +2122,7 @@ export class ReverseWorkerEngine {
       });
     } finally {
       audioData.close();
+      this.openAudioData = Math.max(0, this.openAudioData - 1);
     }
   }
 
@@ -2335,6 +2351,7 @@ export class ReverseWorkerEngine {
       colorMatrix: this.currentMatrix,
       decodePath: this.decodePath,
       openVideoFrames: this.openVideoFrames,
+      openAudioData: this.openAudioData,
       closedVideoFrames: this.closedVideoFrames,
       leakedVideoFrames: this.openVideoFrames,
       drops: this.drops,
@@ -2445,6 +2462,24 @@ if (
   let mainPort = null;
   let controlPort = null;
 
+  const forwardFatalError = (detail) => {
+    try {
+      mainPort?.postMessage({
+        type: 'fallback',
+        reason: FALLBACK_REASONS.DECODER_ERROR,
+        detail: String(detail || 'worker-error'),
+      });
+    } catch {
+      // ignore closed port
+    }
+  };
+  self.addEventListener?.('error', (event) => {
+    forwardFatalError(event?.message || event?.error?.message || 'worker-uncaught-error');
+  });
+  self.addEventListener?.('unhandledrejection', (event) => {
+    forwardFatalError(event?.reason?.message || event?.reason || 'worker-unhandled-rejection');
+  });
+
   self.onmessage = (event) => {
     const msg = event.data;
     if (!msg || msg.type !== 'bootstrap') {
@@ -2481,6 +2516,19 @@ if (
         return;
       }
       switch (d.type) {
+        case 'ping':
+          mainPort.postMessage({
+            type: 'pong',
+            pingId: d.pingId,
+            nowMs: performance.now(),
+            ptsSec: engine.playheadSec,
+            openVideoFrames: engine.openVideoFrames,
+            openAudioData: engine.openAudioData,
+            buffering: engine.buffering,
+            qualitySwitching: engine.qualitySwitching,
+            gopCount: engine.gops.length,
+          });
+          break;
         case 'register-track':
           engine.handleRegisterTrack(d);
           break;

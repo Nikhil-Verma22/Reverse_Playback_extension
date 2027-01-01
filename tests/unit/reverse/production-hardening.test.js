@@ -377,7 +377,7 @@ describe('Production Hardening Suite (#1-#8)', () => {
     await config.load();
     const { vc } = setupController(config, { currentTime: 10 });
     const rc = new window.VSC.ReverseController(vc.video, vc, config);
-    rc.mode = REVERSE_MODES.TIER1_PLAYING;
+    rc.transition('PLAYING', 'test_play');
     rc.speed = -1.0;
     rc.sourceId = 'src-1';
     rc.mainPort = { postMessage: () => {}, close: () => {} };

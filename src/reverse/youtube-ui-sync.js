@@ -225,17 +225,42 @@ export class YouTubeUiSync {
       if (!target || typeof target.closest !== 'function' || !isInsidePlayer(target)) {
         return;
       }
-      // Never intercept settings menu, quality selector, volume, captions, end-screen, ads, fullscreen, inputs, or our controller.
+      // Never intercept settings menu, quality selector, volume, captions, end-screen, ads, fullscreen, inputs, Debug HUD, or our controller.
+      const recorder = typeof window !== 'undefined' ? window.__vscReverseRecorder : null;
+      if (target.closest('.vsc-reverse-debug-hud')) {
+        return;
+      }
       if (
         target.closest(
           '.ytp-settings-menu, .ytp-popup, .ytp-settings-button, .ytp-mute-button, .ytp-volume-panel, .ytp-fullscreen-button, .ytp-subtitles-button, .ytp-size-button, .ytp-miniplayer-button, .ytp-next-button, .ytp-prev-button, .ytp-ce-element, .ytp-cards-teaser, .ytp-ad-skip-button, .ytp-endscreen-content, .ytp-chrome-bottom a, .ytp-autonav-toggle-button, input, textarea, [contenteditable="true"], vsc-controller'
         )
       ) {
+        if (recorder?.isRecording?.()) {
+          const hit = target.closest(
+            '.ytp-mute-button, .ytp-volume-panel, .ytp-settings-button, .ytp-menuitem, .ytp-fullscreen-button, .ytp-subtitles-button, .ytp-size-button'
+          );
+          if (hit) {
+            recorder.log('user_input', 'ui_click', {
+              targetSelector: hit.className || hit.tagName,
+              button: event.button,
+              logicalSpeedBefore: this.video?.vsc?.logicalSpeed ?? this.video?.playbackRate ?? 1,
+              ptsBefore: this.video?.vsc?.reverseController?.getPlayheadSec?.() ?? 0,
+              videoTimeBefore: this.video?.currentTime ?? 0,
+            });
+          }
+        }
         return;
       }
       if (target.closest('.ytp-play-button')) {
         event.preventDefault();
         event.stopImmediatePropagation();
+        recorder?.log?.('user_input', 'ui_click', {
+          targetSelector: '.ytp-play-button',
+          button: event.button,
+          logicalSpeedBefore: this.video?.vsc?.logicalSpeed ?? this.video?.playbackRate ?? 1,
+          ptsBefore: this.video?.vsc?.reverseController?.getPlayheadSec?.() ?? 0,
+          videoTimeBefore: this.video?.currentTime ?? 0,
+        });
         this.onTogglePause?.();
         return;
       }
@@ -246,6 +271,13 @@ export class YouTubeUiSync {
           this._suppressNextBarClick = false;
           return;
         }
+        recorder?.log?.('user_input', 'ui_click', {
+          targetSelector: '.ytp-progress-bar',
+          button: event.button,
+          logicalSpeedBefore: this.video?.vsc?.logicalSpeed ?? this.video?.playbackRate ?? 1,
+          ptsBefore: this.video?.vsc?.reverseController?.getPlayheadSec?.() ?? 0,
+          videoTimeBefore: this.video?.currentTime ?? 0,
+        });
         seekFromEvent(event, false);
         return;
       }
@@ -260,6 +292,15 @@ export class YouTubeUiSync {
       ) {
         event.preventDefault();
         event.stopImmediatePropagation();
+        recorder?.log?.('user_input', 'ui_click', {
+          targetSelector: target.classList?.contains('vsc-reverse-canvas')
+            ? '.vsc-reverse-canvas'
+            : '.html5-video-container',
+          button: event.button,
+          logicalSpeedBefore: this.video?.vsc?.logicalSpeed ?? this.video?.playbackRate ?? 1,
+          ptsBefore: this.video?.vsc?.reverseController?.getPlayheadSec?.() ?? 0,
+          videoTimeBefore: this.video?.currentTime ?? 0,
+        });
         this.onTogglePause?.();
       }
     };

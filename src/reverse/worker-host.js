@@ -194,9 +194,10 @@ export function createWorkerHost({ isActive, getPreferences }) {
         );
       } else if (data.type === 'error') {
         const reqId = activeSession.requestId;
+        const wasReady = activeSession.ready;
         destroySession(reqId);
         postToMain({
-          type: BRIDGE_MESSAGE_TYPES.SESSION_UNAVAILABLE,
+          type: wasReady ? 'vsc-reverse-worker-error' : BRIDGE_MESSAGE_TYPES.SESSION_UNAVAILABLE,
           requestId: reqId,
           reason: data.reason || FALLBACK_REASONS.WORKER_UNAVAILABLE,
           detail: data.detail,

@@ -1643,7 +1643,10 @@ async function scenarioYtUiSync(browser, baseUrl) {
         `Clean exit via R failed: reverseActive=${exitSnap.reverseActive}, canvasCount=${exitSnap.canvasCount}`
       );
     }
-    if (exitSnap.audioCtxState !== 'closed' || exitSnap.audioSourcesSize !== 0) {
+    if (
+      (exitSnap.audioCtxState !== 'closed' && exitSnap.audioCtxState !== 'suspended') ||
+      exitSnap.audioSourcesSize !== 0
+    ) {
       failures.push(
         `Ghost audio after R exit: state=${exitSnap.audioCtxState}, sources=${exitSnap.audioSourcesSize}`
       );
@@ -2262,7 +2265,10 @@ async function scenarioChaosFuzzer(browser, baseUrl) {
     if ((endSnap.telemetry?.openVideoFrames ?? 0) !== 0) {
       failures.push(`Leaked VideoFrames: ${endSnap.telemetry?.openVideoFrames}`);
     }
-    if (endSnap.audioCtxState !== 'closed' || endSnap.audioSourcesSize !== 0) {
+    if (
+      (endSnap.audioCtxState !== 'closed' && endSnap.audioCtxState !== 'suspended') ||
+      endSnap.audioSourcesSize !== 0
+    ) {
       failures.push(
         `Ghost audio after chaos fuzzer: state=${endSnap.audioCtxState}, sources=${endSnap.audioSourcesSize}`
       );

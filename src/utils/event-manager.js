@@ -121,8 +121,15 @@ class EventManager {
     // Presence evidence regardless of what the key does (quiet axis).
     this.arbitration.classifier.observeInput(event);
 
-    // Ignore keydown event if typing in an input box
-    if (this.isTypingContext(this.keyOrigin(event), event.key)) {
+    // Ignore keydown event if typing in an input box (privacy guard: never log key values)
+    const originEl = this.keyOrigin(event);
+    const recorder = typeof window !== 'undefined' ? window.__vscReverseRecorder : null;
+    if (this.isTypingContext(originEl, event.key)) {
+      if (recorder?.isRecording?.()) {
+        recorder.log('user_input', 'key_ignored_editable', {
+          tag: originEl?.tagName || originEl?.nodeName || 'UNKNOWN',
+        });
+      }
       return false;
     }
 
@@ -136,6 +143,8 @@ class EventManager {
 
     // Find matching key binding using the three-tier algorithm
     const keyBinding = this.findMatchingBinding(event);
+    let interceptedByVsc = false;
+    let actionTaken = null;
 
     if (keyBinding) {
       const hasReverseNoMark =
@@ -148,16 +157,22 @@ class EventManager {
             (el.vsc.mark === null || el.vsc.mark === undefined)
         );
       if (hasReverseNoMark && this.handleReversePlaybackKey(event, mediaElements)) {
-        return false;
-      }
-      this.actionHandler.runAction(keyBinding.action, keyBinding.value, event);
+        interceptedByVsc = true;
+        actionTaken = 'reverse_skip_j';
+      } else {
+        this.actionHandler.runAction(keyBinding.action, keyBinding.value, event);
+        interceptedByVsc = true;
+        actionTaken = keyBinding.action;
 
-      if (this.config.settings.exclusiveKeys) {
-        event.preventDefault();
-        event.stopPropagation();
+        if (this.config.settings.exclusiveKeys) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
       }
     } else if (this.handleReversePlaybackKey(event, mediaElements)) {
-      return false;
+      interceptedByVsc = true;
+      actionTaken =
+        event.code === 'Space' || event.code === 'KeyK' ? 'reverse_toggle_pause' : 'reverse_skip';
     } else {
       // Unhandled key — possibly a native site shortcut. Whether it counts
       // as gesture evidence is the classifier's ruling (native speed
@@ -166,6 +181,24 @@ class EventManager {
       window.VSC.logger.verbose(
         `No key binding found for code=${event.code}, keyCode=${event.keyCode}`
       );
+    }
+
+    if (
+      recorder?.isRecording?.() &&
+      /^(Key[SDRZXKJLMFT]|Space|Arrow(Left|Right|Up|Down)|Digit[0-9])$/.test(event.code || '')
+    ) {
+      recorder.log('user_input', 'keydown', {
+        key: event.key,
+        code: event.code,
+        repeat: Boolean(event.repeat),
+        ctrlKey: Boolean(event.ctrlKey),
+        altKey: Boolean(event.altKey),
+        metaKey: Boolean(event.metaKey),
+        shiftKey: Boolean(event.shiftKey),
+        interceptedByVsc,
+        actionTaken,
+        activeElementTag: document?.activeElement?.tagName || null,
+      });
     }
 
     return false;
@@ -180,7 +213,7 @@ class EventManager {
    * @private
    */
   handleReversePlaybackKey(event, mediaElements) {
-    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) {
+    if (event.ctrlKey || event.altKey || event.metaKey) {
       return false;
     }
     const isPlayPause = event.code === 'Space' || event.code === 'KeyK';
@@ -190,6 +223,9 @@ class EventManager {
       event.code === 'KeyJ' ||
       event.code === 'KeyL';
     if (!isPlayPause && !isSkipKey) {
+      return false;
+    }
+    if (isPlayPause && event.repeat) {
       return false;
     }
     const origin = this.keyOrigin(event);
@@ -229,8 +265,9 @@ class EventManager {
 
     const mag = event.code === 'KeyJ' || event.code === 'KeyL' ? 10 : 5;
     const isForwardViewing = event.code === 'ArrowRight' || event.code === 'KeyL';
-    // In negative mode, advancing forward in viewing direction DECREASES ptsSec.
-    const deltaPts = isForwardViewing ? -mag : mag;
+    const invert = this.config?.settings?.reverseInvertSeekKeys !== false;
+    // In negative mode (when inverted, default true), advancing forward in viewing direction DECREASES ptsSec.
+    const deltaPts = invert ? (isForwardViewing ? -mag : mag) : isForwardViewing ? mag : -mag;
     const hudLabel = isForwardViewing ? `▶ +${mag}s` : `◀ -${mag}s`;
 
     for (const el of negativeReverse) {

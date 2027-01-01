@@ -66,17 +66,24 @@
       const ctrlChannel = new MessageChannel();
       controlPort = ctrlChannel.port1;
 
-      worker.onerror = (err) => {
+      const reportFatal = (detail) => {
         window.parent.postMessage(
           {
             channel: CHANNEL,
             type: 'error',
             nonce: sessionNonce,
             reason: 'worker-unavailable',
-            detail: String(err?.message || 'worker error'),
+            detail: String(detail || 'worker error'),
           },
           '*'
         );
+      };
+
+      worker.onerror = (err) => {
+        reportFatal(err?.message || 'worker error');
+      };
+      worker.onmessageerror = () => {
+        reportFatal('worker message deserialization error');
       };
 
       worker.postMessage(

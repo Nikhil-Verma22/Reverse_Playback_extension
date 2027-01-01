@@ -245,8 +245,9 @@ describe('Phase 2 Hardening Regressions', () => {
       await loadCoreModules();
     });
 
-    it('closes AudioContext and refreshes __vscReverseDiag immediately on Tier 2 entry', async () => {
+    it('suspends singleton AudioContext on Tier 2 entry, closes on destroy, and refreshes __vscReverseDiag immediately', async () => {
       const closeSpy = vi.fn(() => Promise.resolve());
+      const suspendSpy = vi.fn(() => Promise.resolve());
       const origAudioCtx = window.AudioContext;
       const origTap = window.__vscMseTap;
       window.AudioContext = class {
@@ -255,11 +256,18 @@ describe('Phase 2 Hardening Regressions', () => {
           this.currentTime = 0;
         }
         createGain() {
-          return { gain: { value: 1 }, connect: vi.fn() };
+          return {
+            gain: { value: 1, cancelScheduledValues: vi.fn(), setValueAtTime: vi.fn() },
+            connect: vi.fn(),
+          };
         }
         resume() {
           this.state = 'running';
           return Promise.resolve();
+        }
+        suspend() {
+          this.state = 'suspended';
+          return suspendSpy();
         }
         close() {
           this.state = 'closed';
@@ -285,12 +293,16 @@ describe('Phase 2 Hardening Regressions', () => {
 
         rc._ensureTopLevelAudio();
         rc._enterTier2(-1.0, 'drm');
-        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(suspendSpy).toHaveBeenCalledTimes(1);
+        expect(closeSpy).toHaveBeenCalledTimes(0);
         expect(rc.getMode()).toBe(REVERSE_MODES.TIER2_PLAYING);
         expect(window.__vscReverseDiag.tier).toBe(2);
         expect(window.__vscReverseDiag.mode).toBe(REVERSE_MODES.TIER2_PLAYING);
-        expect(window.__vscReverseDiag.audioContextState).toBe('closed');
+        expect(window.__vscReverseDiag.audioContextState).toBe('suspended');
         rc.deactivate();
+        expect(closeSpy).toHaveBeenCalledTimes(0);
+        rc.destroy();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
       } finally {
         window.AudioContext = origAudioCtx;
         window.__vscMseTap = origTap;
